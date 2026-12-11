@@ -3,7 +3,7 @@ from pathlib import Path
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, RedirectResponse
 
 import app.models  # noqa: F401  (registers tables)
 from app.api.admin import router as admin_router
@@ -11,7 +11,7 @@ from app.api.auth import router as auth_router
 from app.db.database import Base, SessionLocal, engine
 from app.services.seed import seed_super_admin
 
-ADMIN_PAGE = Path(__file__).resolve().parent / "static" / "admin.html"
+LOGIN_PAGE = Path(__file__).resolve().parent / "static" / "admin.html"
 
 
 @asynccontextmanager
@@ -54,14 +54,9 @@ app.include_router(auth_router)
 app.include_router(admin_router)
 
 
-@app.get("/")
-def home():
-    return {
-        "message": "Chat App Backend is running",
-        "status": "success",
-        "admin_dashboard": "/admin",
-        "docs": "/docs",
-    }
+@app.get("/", include_in_schema=False)
+def login_page():
+    return FileResponse(LOGIN_PAGE, headers={"Cache-Control": "no-cache"})
 
 
 @app.get("/health")
@@ -70,5 +65,5 @@ def health_check():
 
 
 @app.get("/admin", include_in_schema=False)
-def admin_dashboard():
-    return FileResponse(ADMIN_PAGE, headers={"Cache-Control": "no-cache"})
+def admin_shortcut():
+    return RedirectResponse(url="/", status_code=307)
