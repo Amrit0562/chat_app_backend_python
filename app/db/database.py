@@ -7,12 +7,10 @@ from app.core.config import settings
 
 
 def _engine():
-    if settings.database_url.startswith("sqlite"):
-        return create_engine(
-            settings.database_url,
-            connect_args={"check_same_thread": False},
-        )
-    return create_engine(settings.database_url, pool_pre_ping=True)
+    url = settings.sqlalchemy_url()
+    if url.startswith("sqlite"):
+        return create_engine(url, connect_args={"check_same_thread": False})
+    return create_engine(url, pool_pre_ping=True, pool_recycle=3600)
 
 
 engine = _engine()

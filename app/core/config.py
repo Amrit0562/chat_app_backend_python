@@ -1,4 +1,5 @@
 from pathlib import Path
+from urllib.parse import quote_plus
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -15,13 +16,29 @@ class Settings(BaseSettings):
     app_name: str = "Chat App Backend"
     app_env: str = "development"
     app_debug: bool = True
-    database_url: str = "sqlite:///./chat_app.db"
+    db_engine: str = "MySQL"
+    db_name: str = "chat_app"
+    db_user: str = "root"
+    db_password: str = "root"
+    db_host: str = "127.0.0.1"
+    db_port: int = 3306
     jwt_secret_key: str = "dev-only-change-me"
     jwt_algorithm: str = "HS256"
     access_token_expire_minutes: int = 30
     super_admin_username: str = "superadmin"
     super_admin_email: str = "superadmin@example.com"
     super_admin_password: str = "ChangeMe123!"
+
+    def sqlalchemy_url(self) -> str:
+        engine = self.db_engine.strip().lower()
+        if engine in {"sqlite", "sqlite3"}:
+            return f"sqlite:///./{self.db_name}.db"
+        user = quote_plus(self.db_user)
+        password = quote_plus(self.db_password)
+        return (
+            f"mysql+pymysql://{user}:{password}@{self.db_host}:{self.db_port}/"
+            f"{self.db_name}?charset=utf8mb4"
+        )
 
 
 settings = Settings()
