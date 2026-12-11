@@ -1,0 +1,548 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex">
+  <title>Admin · Chat App</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --ink: #17202b;
+      --muted: #66758a;
+      --line: #e4eaf1;
+      --bg: #eef2f6;
+      --card: #ffffff;
+      --accent: #1f6feb;
+      --danger: #9f1d1d;
+      --danger-bg: #fdecec;
+      --note: #fff7e8;
+      --note-ink: #8a5a00;
+    }
+    * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      background: var(--bg);
+      color: var(--ink);
+      font: 15px/1.45 "Segoe UI", sans-serif;
+    }
+    button, input, select { font: inherit; }
+    button { cursor: pointer; }
+    button:disabled { cursor: default; opacity: 0.55; }
+    .login-wrap {
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+    }
+    .card, .panel {
+      background: var(--card);
+      border-radius: 16px;
+      box-shadow: 0 10px 30px rgba(20, 30, 50, 0.06);
+    }
+    .card { width: min(100%, 420px); padding: 28px; }
+    .card h1 { margin: 0 0 6px; font-size: 24px; }
+    .lede { margin: 0 0 20px; color: var(--muted); }
+    label { display: flex; flex-direction: column; gap: 6px; margin-bottom: 14px; font-size: 14px; }
+    input, select {
+      width: 100%;
+      border: 1px solid #d5dbe3;
+      border-radius: 8px;
+      padding: 10px 12px;
+      background: white;
+      color: var(--ink);
+    }
+    .primary, .save {
+      border: 0;
+      border-radius: 8px;
+      background: var(--accent);
+      color: white;
+    }
+    .primary { width: 100%; padding: 11px 14px; }
+    .save { padding: 8px 12px; }
+    .ghost, .quiet {
+      border-radius: 8px;
+      background: transparent;
+    }
+    .ghost { color: white; border: 1px solid rgba(255, 255, 255, 0.35); padding: 8px 12px; }
+    .quiet { color: var(--ink); border: 1px solid #d5dbe3; padding: 10px 12px; background: white; }
+    .error {
+      margin: 0 0 14px;
+      padding: 10px 12px;
+      border-radius: 8px;
+      background: var(--danger-bg);
+      color: var(--danger);
+    }
+    .topbar {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 16px;
+      padding: 16px 24px;
+      background: #152033;
+      color: white;
+      position: sticky;
+      top: 0;
+      z-index: 2;
+    }
+    .topbar h1 { margin: 0; font-size: 18px; }
+    .who { display: flex; align-items: center; gap: 12px; }
+    .page { width: min(1100px, calc(100% - 32px)); margin: 0 auto; padding: 24px 0 48px; }
+    .note {
+      margin: 0 0 16px;
+      padding: 12px 14px;
+      border-radius: 10px;
+      background: var(--note);
+      color: var(--note-ink);
+    }
+    .stats { display: flex; flex-wrap: wrap; gap: 10px; }
+    .stat {
+      background: white;
+      border-radius: 12px;
+      padding: 12px 14px;
+      min-width: 110px;
+    }
+    .stat strong { display: block; font-size: 20px; }
+    .stat span { color: var(--muted); font-size: 13px; }
+    .toolbar { display: flex; gap: 10px; margin: 16px 0; }
+    .toolbar input { flex: 1; }
+    .create-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+    .create-actions { display: flex; justify-content: flex-end; margin-top: 4px; }
+    .create-actions .primary { width: auto; padding-inline: 16px; }
+    .panel { padding: 8px 8px 4px; }
+    #create-form { padding: 16px; margin-bottom: 16px; }
+    .table-wrap { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; }
+    th, td { text-align: left; padding: 12px 10px; border-bottom: 1px solid var(--line); vertical-align: middle; }
+    th { font-size: 12px; letter-spacing: 0.04em; text-transform: uppercase; color: var(--muted); }
+    td select { width: auto; min-width: 150px; }
+    .sub { color: var(--muted); font-size: 13px; }
+    .name { font-weight: 600; }
+    .action { display: flex; gap: 8px; align-items: center; }
+    .pill {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: #eef2ff;
+      color: #243056;
+      font-size: 13px;
+    }
+    .toast {
+      position: fixed;
+      right: 20px;
+      bottom: 20px;
+      max-width: min(360px, calc(100% - 40px));
+      padding: 12px 14px;
+      border-radius: 10px;
+      background: #17202b;
+      color: white;
+      opacity: 0;
+      transform: translateY(8px);
+      transition: 0.2s ease;
+      pointer-events: none;
+    }
+    .toast.show { opacity: 1; transform: none; }
+    @media (max-width: 700px) {
+      .create-grid { grid-template-columns: 1fr; }
+      .topbar { align-items: flex-start; flex-direction: column; }
+      .toolbar { flex-direction: column; }
+    }
+  </style>
+</head>
+<body>
+  <div id="login-view" class="login-wrap">
+    <form id="login-form" class="card">
+      <h1>Chat Admin</h1>
+      <p class="lede">Sign in to manage users. Chat members use the mobile app.</p>
+      <label>Username or email
+        <input name="username" autocomplete="username" required>
+      </label>
+      <label>Password
+        <input name="password" type="password" autocomplete="current-password" required>
+      </label>
+      <p id="login-error" class="error" hidden></p>
+      <button id="login-button" class="primary" type="submit">Sign in</button>
+    </form>
+  </div>
+
+  <div id="app-view" hidden>
+    <header class="topbar">
+      <h1>Chat Admin</h1>
+      <div class="who">
+        <span id="who"></span>
+        <button id="logout" class="ghost" type="button">Log out</button>
+      </div>
+    </header>
+    <main class="page">
+      <p id="access-note" class="note" hidden>
+        You can view users. Only a Super Admin or Master Admin can change roles or create users.
+      </p>
+      <div id="stats" class="stats"></div>
+      <div class="toolbar">
+        <input id="search" type="search" placeholder="Search name or email">
+        <button id="add-toggle" class="quiet" type="button">Add user</button>
+        <button id="refresh" class="quiet" type="button">Refresh</button>
+      </div>
+      <form id="create-form" class="panel" hidden>
+        <div class="create-grid">
+          <label>Display name
+            <input name="display_name" maxlength="100">
+          </label>
+          <label>Username
+            <input name="username" required minlength="3" maxlength="50" pattern="[A-Za-z0-9_]+">
+          </label>
+          <label>Email
+            <input name="email" type="email" required maxlength="255">
+          </label>
+          <label>Password
+            <input name="password" type="password" required minlength="8" maxlength="128" autocomplete="new-password">
+          </label>
+          <label>Role
+            <select name="role" id="new-role" required></select>
+          </label>
+        </div>
+        <p id="create-error" class="error" hidden></p>
+        <div class="create-actions">
+          <button id="create-submit" class="primary" type="submit">Create user</button>
+        </div>
+      </form>
+      <div class="panel table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>User</th>
+              <th>Email</th>
+              <th>Role</th>
+              <th>Access</th>
+              <th>Joined</th>
+              <th>Change role</th>
+            </tr>
+          </thead>
+          <tbody id="user-rows"></tbody>
+        </table>
+      </div>
+    </main>
+  </div>
+  <div id="toast" class="toast" role="status"></div>
+  <script>
+    const loginView = document.getElementById("login-view");
+    const appView = document.getElementById("app-view");
+    const loginForm = document.getElementById("login-form");
+    const loginError = document.getElementById("login-error");
+    const loginButton = document.getElementById("login-button");
+    const createForm = document.getElementById("create-form");
+    const createError = document.getElementById("create-error");
+    const userRows = document.getElementById("user-rows");
+    const stats = document.getElementById("stats");
+    const search = document.getElementById("search");
+    const accessNote = document.getElementById("access-note");
+    const addToggle = document.getElementById("add-toggle");
+
+    let token = localStorage.getItem("admin_token") || "";
+    let currentUser = null;
+    let meta = null;
+    let users = [];
+    let toastTimer = null;
+
+    function el(tag, className, text) {
+      const node = document.createElement(tag);
+      if (className) node.className = className;
+      if (text != null) node.textContent = text;
+      return node;
+    }
+
+    function errorMessage(data) {
+      if (!data || data.detail == null) return "Request failed";
+      if (typeof data.detail === "string") return data.detail;
+      if (Array.isArray(data.detail)) {
+        return data.detail.map((item) => item.msg || "Invalid value").join(" ");
+      }
+      return "Request failed";
+    }
+
+    function toast(message) {
+      const node = document.getElementById("toast");
+      node.textContent = message;
+      node.classList.add("show");
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => node.classList.remove("show"), 2800);
+    }
+
+    async function api(method, path, body, auth = true) {
+      const headers = {};
+      if (body !== undefined) headers["Content-Type"] = "application/json";
+      if (auth && token) headers.Authorization = "Bearer " + token;
+      const response = await fetch(path, {
+        method,
+        headers,
+        body: body !== undefined ? JSON.stringify(body) : undefined,
+      });
+      let data = null;
+      try {
+        data = await response.json();
+      } catch (_error) {
+        data = null;
+      }
+      return { ok: response.ok, status: response.status, data };
+    }
+
+    function roleLabel(value) {
+      const match = (meta && meta.roles || []).find((item) => item.value === value);
+      return match ? match.label : value;
+    }
+
+    function accessLabel(user) {
+      if (user.full_backend_access) return "Full backend";
+      if (user.can_open_admin) return "View only";
+      return "Chat app";
+    }
+
+    function formatDate(value) {
+      const date = new Date(value);
+      if (Number.isNaN(date.getTime())) return "";
+      return date.toLocaleString();
+    }
+
+    function showLogin(message) {
+      appView.hidden = true;
+      loginView.hidden = false;
+      loginError.hidden = !message;
+      loginError.textContent = message || "";
+    }
+
+    function signOut() {
+      token = "";
+      currentUser = null;
+      localStorage.removeItem("admin_token");
+      loginForm.reset();
+      search.value = "";
+      showLogin("");
+    }
+
+    function fillRoleSelect(select) {
+      select.replaceChildren();
+      for (const role of meta.assignable_roles) {
+        const option = document.createElement("option");
+        option.value = role.value;
+        option.textContent = role.label;
+        select.append(option);
+      }
+      if ([...select.options].some((option) => option.value === "user")) {
+        select.value = "user";
+      }
+    }
+
+    function renderStats() {
+      const counts = {};
+      for (const role of meta.roles) counts[role.value] = 0;
+      for (const user of users) counts[user.role] = (counts[user.role] || 0) + 1;
+      stats.replaceChildren();
+      const total = el("div", "stat");
+      total.append(el("strong", null, String(users.length)), el("span", null, "Users"));
+      stats.append(total);
+      for (const role of meta.roles) {
+        const card = el("div", "stat");
+        card.append(el("strong", null, String(counts[role.value] || 0)), el("span", null, role.label));
+        stats.append(card);
+      }
+    }
+
+    function renderTable() {
+      const query = search.value.trim().toLowerCase();
+      const visible = users.filter((user) => {
+        if (!query) return true;
+        return [user.display_name, user.username, user.email, user.role]
+          .join(" ")
+          .toLowerCase()
+          .includes(query);
+      });
+      userRows.replaceChildren();
+      if (!visible.length) {
+        const row = document.createElement("tr");
+        const cell = el("td", "sub", "No users found");
+        cell.colSpan = 6;
+        row.append(cell);
+        userRows.append(row);
+        return;
+      }
+      for (const user of visible) {
+        const row = document.createElement("tr");
+        const name = el("td");
+        name.append(el("div", "name", user.display_name), el("div", "sub", "@" + user.username + " · #" + user.id));
+        const email = el("td", null, user.email);
+        const role = el("td");
+        role.append(el("span", "pill", roleLabel(user.role)));
+        const access = el("td", null, accessLabel(user));
+        const joined = el("td", "sub", formatDate(user.created_at));
+        const actionCell = el("td");
+        const action = el("div", "action");
+        if (!user.can_change_role) {
+          const reason = currentUser && user.id === currentUser.id ? "Your account" : "Locked";
+          action.append(el("span", "sub", reason));
+        } else {
+          const select = document.createElement("select");
+          select.className = "role";
+          const options = meta.assignable_roles.slice();
+          if (!options.some((item) => item.value === user.role)) {
+            options.unshift({ value: user.role, label: roleLabel(user.role) });
+          }
+          for (const item of options) {
+            const option = document.createElement("option");
+            option.value = item.value;
+            option.textContent = item.label;
+            select.append(option);
+          }
+          select.value = user.role;
+          const save = el("button", "save", "Save");
+          save.type = "button";
+          save.disabled = true;
+          select.addEventListener("change", () => {
+            save.disabled = select.value === user.role;
+          });
+          save.addEventListener("click", async () => {
+            if (select.value === user.role) return;
+            const label = roleLabel(select.value);
+            if (!window.confirm("Change @" + user.username + " to " + label + "?")) {
+              select.value = user.role;
+              save.disabled = true;
+              return;
+            }
+            save.disabled = true;
+            const result = await api("PATCH", "/api/admin/users/" + user.id + "/role", { role: select.value });
+            if (!result.ok) {
+              toast(errorMessage(result.data));
+              select.value = user.role;
+              return;
+            }
+            toast("Role updated");
+            await loadUsers();
+          });
+          action.append(select, save);
+        }
+        actionCell.append(action);
+        row.append(name, email, role, access, joined, actionCell);
+        userRows.append(row);
+      }
+    }
+
+    async function loadUsers() {
+      const result = await api("GET", "/api/admin/users");
+      if (result.status === 401) {
+        signOut();
+        showLogin("Your session expired. Sign in again.");
+        return;
+      }
+      if (!result.ok) {
+        toast(errorMessage(result.data));
+        return;
+      }
+      users = result.data;
+      renderStats();
+      renderTable();
+    }
+
+    async function showDashboard(user) {
+      currentUser = user;
+      const metaResult = await api("GET", "/api/admin/meta");
+      if (!metaResult.ok) {
+        showLogin(errorMessage(metaResult.data));
+        return;
+      }
+      meta = metaResult.data;
+      loginView.hidden = true;
+      appView.hidden = false;
+      document.getElementById("who").textContent = user.display_name + " · " + roleLabel(user.role);
+      accessNote.hidden = !!user.full_backend_access;
+      addToggle.hidden = !user.full_backend_access;
+      createForm.hidden = true;
+      if (user.full_backend_access) fillRoleSelect(document.getElementById("new-role"));
+      await loadUsers();
+    }
+
+    loginForm.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      loginError.hidden = true;
+      loginButton.disabled = true;
+      loginButton.textContent = "Signing in...";
+      try {
+        const result = await api("POST", "/api/auth/login", {
+          username: loginForm.username.value,
+          password: loginForm.password.value,
+        }, false);
+        if (!result.ok) {
+          showLogin(errorMessage(result.data));
+          return;
+        }
+        if (!result.data.user.can_open_admin) {
+          showLogin("This account cannot open the admin dashboard.");
+          return;
+        }
+        token = result.data.access_token;
+        localStorage.setItem("admin_token", token);
+        loginForm.password.value = "";
+        await showDashboard(result.data.user);
+      } catch (_error) {
+        showLogin("Could not reach the server.");
+      } finally {
+        loginButton.disabled = false;
+        loginButton.textContent = "Sign in";
+      }
+    });
+
+    createForm.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      createError.hidden = true;
+      const button = document.getElementById("create-submit");
+      button.disabled = true;
+      const result = await api("POST", "/api/admin/users", {
+        username: createForm.username.value,
+        email: createForm.email.value,
+        password: createForm.password.value,
+        display_name: createForm.display_name.value,
+        role: createForm.role.value,
+      });
+      button.disabled = false;
+      if (!result.ok) {
+        createError.hidden = false;
+        createError.textContent = errorMessage(result.data);
+        return;
+      }
+      createForm.reset();
+      fillRoleSelect(createForm.role);
+      toast("User created");
+      await loadUsers();
+    });
+
+    addToggle.addEventListener("click", () => {
+      createForm.hidden = !createForm.hidden;
+    });
+    document.getElementById("refresh").addEventListener("click", loadUsers);
+    document.getElementById("logout").addEventListener("click", signOut);
+    search.addEventListener("input", renderTable);
+
+    async function boot() {
+      if (!token) {
+        showLogin("");
+        return;
+      }
+      try {
+        const me = await api("GET", "/api/auth/me");
+        if (!me.ok || !me.data.can_open_admin) {
+          token = "";
+          localStorage.removeItem("admin_token");
+          showLogin(me.ok ? "This account cannot open the admin dashboard." : "");
+          return;
+        }
+        await showDashboard(me.data);
+      } catch (_error) {
+        showLogin("Could not reach the server.");
+      }
+    }
+
+    boot();
+  </script>
+</body>
+</html>
