@@ -25,9 +25,6 @@ class Settings(BaseSettings):
     jwt_secret_key: str = "dev-only-change-me"
     jwt_algorithm: str = "HS256"
     access_token_expire_minutes: int = 30
-    super_admin_username: str = "superadmin"
-    super_admin_email: str = "superadmin@example.com"
-    super_admin_password: str = "ChangeMe123!"
 
     def sqlalchemy_url(self) -> str:
         engine = self.db_engine.strip().lower()
