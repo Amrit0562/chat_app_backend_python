@@ -8,6 +8,8 @@ from fastapi.responses import FileResponse, RedirectResponse
 import app.models  # noqa: F401  (registers tables)
 from app.api.admin import router as admin_router
 from app.api.auth import router as auth_router
+from app.api.chats import router as chats_router
+from app.api.users import router as users_router
 from app.db.database import Base, SessionLocal, engine
 from app.services.seed import seed_super_admin
 
@@ -36,6 +38,10 @@ app = FastAPI(
     openapi_tags=[
         {"name": "auth", "description": "Registration and login for the chat app."},
         {
+            "name": "chats",
+            "description": "Chat list, threads, and text messages for the app.",
+        },
+        {
             "name": "admin",
             "description": "User administration. Changing roles requires super_admin or master_admin.",
         },
@@ -51,6 +57,8 @@ app.add_middleware(
 )
 
 app.include_router(auth_router)
+app.include_router(users_router)
+app.include_router(chats_router)
 app.include_router(admin_router)
 
 
