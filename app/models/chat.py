@@ -1,6 +1,6 @@
 from datetime import datetime, timezone
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, String, Text, UniqueConstraint
+from sqlalchemy import DateTime, ForeignKey, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.database import Base
@@ -12,15 +12,16 @@ def _utcnow() -> datetime:
 
 
 class Conversation(Base):
+    """One support thread between a user and the platform."""
+
     __tablename__ = "conversations"
 
     id: Mapped[int] = mapped_column(primary_key=True)
-    is_group: Mapped[bool] = mapped_column(Boolean, default=False)
-    title: Mapped[str | None] = mapped_column(String(100), nullable=True)
-    direct_key: Mapped[str | None] = mapped_column(String(64), unique=True, nullable=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), unique=True, index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
 
+    user: Mapped[User] = relationship(foreign_keys=[user_id])
     members: Mapped[list["ConversationMember"]] = relationship(
         back_populates="conversation",
         cascade="all, delete-orphan",
@@ -28,6 +29,8 @@ class Conversation(Base):
 
 
 class ConversationMember(Base):
+    """Read cursor for the user or for one admin on a support thread."""
+
     __tablename__ = "conversation_members"
     __table_args__ = (UniqueConstraint("conversation_id", "user_id", name="uq_conversation_member"),)
 

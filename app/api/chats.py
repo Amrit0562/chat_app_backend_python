@@ -1,63 +1,37 @@
-from fastapi import APIRouter, Depends, Query, Response, status
+from fastapi import APIRouter, Depends, Query
 from sqlalchemy.orm import Session
 
 from app.core.deps import get_current_user
 from app.db.database import get_db
 from app.models import User
-from app.schemas.chat import (
-    ConversationDetail,
-    ConversationOut,
-    CreateConversationRequest,
-    MessageOut,
-    MessagePage,
-    SendMessageRequest,
-)
-from app.services.chats import (
-    create_conversation,
-    get_conversation,
-    list_conversations,
-    list_messages,
-    mark_read,
-    send_message,
-)
+from app.schemas.chat import ConversationOut, MessageOut, MessagePage, SendMessageRequest
+from app.services.chats import get_conversation, list_conversations, list_messages, mark_read, send_message
 
 router = APIRouter(prefix="/api/conversations", tags=["chats"])
 
 
-@router.get("", response_model=list[ConversationOut], summary="List chats for the signed-in user")
+@router.get("", response_model=list[ConversationOut], summary="Support threads visible to the signed-in account")
 def list_chats(
-    q: str | None = Query(default=None, max_length=100, description="Filter by title, subtitle, or latest message"),
+    q: str | None = Query(default=None, max_length=100, description="Filter by name or message text"),
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> list[ConversationOut]:
     return list_conversations(db, user, q)
 
 
-@router.post("", response_model=ConversationOut, summary="Start a direct chat or a group")
-def start_chat(
-    body: CreateConversationRequest,
-    response: Response,
-    user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
-) -> ConversationOut:
-    summary, created = create_conversation(db, user, body)
-    response.status_code = status.HTTP_201_CREATED if created else status.HTTP_200_OK
-    return summary
-
-
-@router.get("/{conversation_id}", response_model=ConversationDetail, summary="Chat header and members")
+@router.get("/{conversation_id}", response_model=ConversationOut, summary="One support thread")
 def read_chat(
     conversation_id: int,
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
-) -> ConversationDetail:
+) -> ConversationOut:
     return get_conversation(db, user, conversation_id)
 
 
 @router.get(
     "/{conversation_id}/messages",
     response_model=MessagePage,
-    summary="Messages in a chat, oldest first",
+    summary="Messages in a support thread, oldest first",
 )
 def read_messages(
     conversation_id: int,
@@ -72,8 +46,8 @@ def read_messages(
 @router.post(
     "/{conversation_id}/messages",
     response_model=MessageOut,
-    status_code=status.HTTP_201_CREATED,
-    summary="Send a text message",
+    status_code=201,
+    summary="Send a text message on a support thread",
 )
 def post_message(
     conversation_id: int,
@@ -87,7 +61,7 @@ def post_message(
 @router.post(
     "/{conversation_id}/read",
     response_model=ConversationOut,
-    summary="Mark a chat as read",
+    summary="Mark a support thread as read",
 )
 def read_up_to_latest(
     conversation_id: int,

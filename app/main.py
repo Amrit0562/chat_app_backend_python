@@ -9,8 +9,7 @@ import app.models  # noqa: F401  (registers tables)
 from app.api.admin import router as admin_router
 from app.api.auth import router as auth_router
 from app.api.chats import router as chats_router
-from app.api.users import router as users_router
-from app.db.database import Base, SessionLocal, engine
+from app.db.database import Base, SessionLocal, engine, rebuild_legacy_direct_chats
 from app.services.seed import seed_super_admin
 
 LOGIN_PAGE = Path(__file__).resolve().parent / "static" / "admin.html"
@@ -19,6 +18,7 @@ LOGIN_PAGE = Path(__file__).resolve().parent / "static" / "admin.html"
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     Base.metadata.create_all(bind=engine)
+    rebuild_legacy_direct_chats()
     db = SessionLocal()
     try:
         seed_super_admin(db)
@@ -30,8 +30,8 @@ async def lifespan(_app: FastAPI):
 app = FastAPI(
     title="Chat App Backend",
     description=(
-        "API for the chat app and the admin dashboard. "
-        "super_admin and master_admin have full backend access."
+        "Users message the platform. Every admin role can read those threads and reply. "
+        "A user sees replies as Platform Admin."
     ),
     version="1.0.0",
     lifespan=lifespan,
@@ -39,7 +39,7 @@ app = FastAPI(
         {"name": "auth", "description": "Registration and login for the chat app."},
         {
             "name": "chats",
-            "description": "Chat list, threads, and text messages for the app.",
+            "description": "One support thread per user. Staff share that inbox and reply as the platform.",
         },
         {
             "name": "admin",
@@ -57,7 +57,6 @@ app.add_middleware(
 )
 
 app.include_router(auth_router)
-app.include_router(users_router)
 app.include_router(chats_router)
 app.include_router(admin_router)
 

@@ -27,3 +27,30 @@ def get_db() -> Generator[Session, None, None]:
         yield db
     finally:
         db.close()
+
+
+def rebuild_legacy_direct_chats() -> None:
+    """Drop chat tables left over from person-to-person threads.
+
+    Those tables have no user owner column, so they cannot store one
+    platform thread per user. Accounts are left in place.
+    """
+    import logging
+
+    from sqlalchemy import inspect
+
+    from app.models.chat import Conversation, ConversationMember, Message
+
+    inspector = inspect(engine)
+    if not inspector.has_table("conversations"):
+        return
+    columns = {column["name"] for column in inspector.get_columns("conversations")}
+    if "user_id" in columns:
+        return
+    Message.__table__.drop(bind=engine, checkfirst=True)
+    ConversationMember.__table__.drop(bind=engine, checkfirst=True)
+    Conversation.__table__.drop(bind=engine, checkfirst=True)
+    Base.metadata.create_all(bind=engine)
+    logging.getLogger("uvicorn.error").warning(
+        "Rebuilt chat tables so each user has one platform thread. Previous direct chats were removed."
+    )

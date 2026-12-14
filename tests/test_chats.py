@@ -13,124 +13,177 @@ def _register(client, username: str, display_name: str) -> tuple[str, dict]:
     return body["access_token"], body["user"]
 
 
+def _login(client, username: str, password: str = "password123") -> tuple[str, dict]:
+    response = client.post(
+        "/api/auth/login",
+        json={"username": username, "password": password},
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    return body["access_token"], body["user"]
+
+
 def _auth(token: str) -> dict[str, str]:
     return {"Authorization": f"Bearer {token}"}
 
 
-def test_chat_flow_for_the_app_screens(client):
-    alice_token, alice = _register(client, "alice", "Alice Nguyen")
-    bob_token, bob = _register(client, "bob", "Bob Singh")
-    cara_token, cara = _register(client, "cara", "Cara Diaz")
-
-    people = client.get("/api/users", headers=_auth(alice_token), params={"q": "bob"})
-    assert people.status_code == 200
-    assert [person["id"] for person in people.json()] == [bob["id"]]
-    assert people.json()[0]["display_name"] == "Bob Singh"
-    assert people.json()[0]["initials"] == "BS"
-
-    started = client.post(
-        "/api/conversations",
-        headers=_auth(alice_token),
-        json={"member_ids": [bob["id"]]},
+def _create_staff(client, super_token: str, username: str, display_name: str, role: str) -> tuple[str, dict]:
+    created = client.post(
+        "/api/admin/users",
+        headers=_auth(super_token),
+        json={
+            "username": username,
+            "email": f"{username}@example.com",
+            "password": "password123",
+            "display_name": display_name,
+            "role": role,
+        },
     )
-    assert started.status_code == 201, started.text
-    direct = started.json()
-    assert direct["title"] == "Bob Singh"
-    assert direct["is_group"] is False
-    assert direct["peer_id"] == bob["id"]
-    assert direct["unread"] == 0
-    assert direct["latest"] is None
-    assert direct["subtitle"] == "@bob"
+    assert created.status_code == 201, created.text
+    return _login(client, username)
 
-    again = client.post(
-        "/api/conversations",
-        headers=_auth(alice_token),
-        json={"member_ids": [bob["id"]]},
-    )
-    assert again.status_code == 200
-    assert again.json()["id"] == direct["id"]
 
-    self_chat = client.post(
-        "/api/conversations",
-        headers=_auth(alice_token),
-        json={"member_ids": [alice["id"]]},
-    )
-    assert self_chat.status_code == 400
+def test_users_message_the_platform_and_every_admin_can_reply(client):
+    sam_token, _sam = _register(client, "sam", "Sam Okonkwo")
+    riley_token, _riley = _register(client, "riley", "Riley Park")
+    super_token, _super = _login(client, "superadmin", "ChangeMe123!")
+    master_token, _master = _create_staff(client, super_token, "master", "Master Admin", "master_admin")
+    admin_token, _admin = _create_staff(client, super_token, "ada", "Ada Admin", "admin")
+    sub_token, _sub = _create_staff(client, super_token, "mina", "Mina Sub", "sub_admin")
+    staff = {
+        "super_admin": super_token,
+        "master_admin": master_token,
+        "admin": admin_token,
+        "sub_admin": sub_token,
+    }
+
+    opened = client.get("/api/conversations", headers=_auth(sam_token))
+    assert opened.status_code == 200, opened.text
+    assert len(opened.json()) == 1
+    thread = opened.json()[0]
+    assert thread["title"] == "Platform Admin"
+    assert thread["initials"] == "PA"
+    assert thread["subtitle"] == "Support"
+    assert thread["unread"] == 0
+    assert thread["latest"] is None
+
+    other = client.get("/api/conversations", headers=_auth(riley_token))
+    assert other.status_code == 200
+    assert other.json()[0]["id"] != thread["id"]
+    assert other.json()[0]["title"] == "Platform Admin"
+
+    hidden = client.get(f"/api/conversations/{thread['id']}", headers=_auth(riley_token))
+    assert hidden.status_code == 404
+
+    empty_inbox = client.get("/api/conversations", headers=_auth(sub_token))
+    assert empty_inbox.status_code == 200
+    assert empty_inbox.json() == []
 
     sent = client.post(
-        f"/api/conversations/{direct['id']}/messages",
-        headers=_auth(alice_token),
-        json={"text": "  Are you free after 4?  "},
+        f"/api/conversations/{thread['id']}/messages",
+        headers=_auth(sam_token),
+        json={"text": "  I need help with my order  "},
     )
     assert sent.status_code == 201, sent.text
-    message = sent.json()
-    assert message["text"] == "Are you free after 4?"
-    assert message["is_mine"] is True
-    assert message["sender_name"] == "Alice Nguyen"
-    assert message["sent_at"].endswith("Z")
+    assert sent.json()["text"] == "I need help with my order"
+    assert sent.json()["is_mine"] is True
+    assert sent.json()["sender_name"] == "Sam Okonkwo"
+    assert sent.json()["sent_at"].endswith("Z")
 
     blank = client.post(
-        f"/api/conversations/{direct['id']}/messages",
-        headers=_auth(alice_token),
+        f"/api/conversations/{thread['id']}/messages",
+        headers=_auth(sam_token),
         json={"text": "   "},
     )
     assert blank.status_code == 422
 
-    bob_list = client.get("/api/conversations", headers=_auth(bob_token))
-    assert bob_list.status_code == 200
-    bob_direct = bob_list.json()[0]
-    assert bob_direct["title"] == "Alice Nguyen"
-    assert bob_direct["initials"] == "AN"
-    assert bob_direct["unread"] == 1
-    assert bob_direct["latest"]["text"] == "Are you free after 4?"
-    assert bob_direct["latest"]["is_mine"] is False
-    assert bob_direct["latest"]["sender_name"] == "Alice Nguyen"
+    blocked = client.post(
+        f"/api/conversations/{thread['id']}/messages",
+        headers=_auth(riley_token),
+        json={"text": "This is not my thread"},
+    )
+    assert blocked.status_code == 404
 
-    hidden = client.get(f"/api/conversations/{direct['id']}/messages", headers=_auth(cara_token))
-    assert hidden.status_code == 404
+    for role, token in staff.items():
+        inbox = client.get("/api/conversations", headers=_auth(token))
+        assert inbox.status_code == 200, role
+        assert [item["id"] for item in inbox.json()] == [thread["id"]], role
+        item = inbox.json()[0]
+        assert item["title"] == "Sam Okonkwo", role
+        assert item["initials"] == "SO", role
+        assert item["subtitle"] == "@sam", role
+        assert item["unread"] == 1, role
+        assert item["latest"]["text"] == "I need help with my order", role
+        assert item["latest"]["is_mine"] is False, role
+        assert item["latest"]["sender_name"] == "Sam Okonkwo", role
 
-    thread = client.get(f"/api/conversations/{direct['id']}/messages", headers=_auth(bob_token))
-    assert thread.status_code == 200
-    body = thread.json()
-    assert body["has_more"] is False
-    assert body["messages"][0]["text"] == "Are you free after 4?"
-    assert body["messages"][0]["is_mine"] is False
+    reply = client.post(
+        f"/api/conversations/{thread['id']}/messages",
+        headers=_auth(sub_token),
+        json={"text": "We can help with that."},
+    )
+    assert reply.status_code == 201, reply.text
+    assert reply.json()["is_mine"] is True
+    assert reply.json()["sender_name"] == "Mina Sub"
 
-    marked = client.post(f"/api/conversations/{direct['id']}/read", headers=_auth(bob_token))
+    user_thread = client.get(f"/api/conversations/{thread['id']}/messages", headers=_auth(sam_token))
+    assert user_thread.status_code == 200
+    messages = user_thread.json()["messages"]
+    assert [message["text"] for message in messages] == [
+        "I need help with my order",
+        "We can help with that.",
+    ]
+    assert messages[1]["is_mine"] is False
+    assert messages[1]["sender_name"] == "Platform Admin"
+    assert "Mina" not in user_thread.text
+
+    user_list = client.get("/api/conversations", headers=_auth(sam_token))
+    assert user_list.json()[0]["unread"] == 1
+    assert user_list.json()[0]["latest"]["sender_name"] == "Platform Admin"
+    assert user_list.json()[0]["title"] == "Platform Admin"
+
+    sub_view = client.get(f"/api/conversations/{thread['id']}/messages", headers=_auth(sub_token))
+    assert sub_view.json()["messages"][1]["is_mine"] is True
+    assert sub_view.json()["messages"][1]["sender_name"] == "Mina Sub"
+
+    master_view = client.get(f"/api/conversations/{thread['id']}/messages", headers=_auth(master_token))
+    assert master_view.json()["messages"][1]["is_mine"] is False
+    assert master_view.json()["messages"][1]["sender_name"] == "Mina Sub"
+
+    second = client.post(
+        f"/api/conversations/{thread['id']}/messages",
+        headers=_auth(master_token),
+        json={"text": "I checked the order."},
+    )
+    assert second.status_code == 201, second.text
+
+    after_two = client.get(f"/api/conversations/{thread['id']}/messages", headers=_auth(sam_token))
+    platform_replies = [message for message in after_two.json()["messages"] if not message["is_mine"]]
+    assert [message["sender_name"] for message in platform_replies] == ["Platform Admin", "Platform Admin"]
+
+    staff_names = client.get(f"/api/conversations/{thread['id']}/messages", headers=_auth(admin_token))
+    assert [message["sender_name"] for message in staff_names.json()["messages"]] == [
+        "Sam Okonkwo",
+        "Mina Sub",
+        "Master Admin",
+    ]
+
+    marked = client.post(f"/api/conversations/{thread['id']}/read", headers=_auth(admin_token))
     assert marked.status_code == 200
     assert marked.json()["unread"] == 0
 
-    group = client.post(
-        "/api/conversations",
-        headers=_auth(alice_token),
-        json={"title": "Design crew", "member_ids": [bob["id"], cara["id"]]},
-    )
-    assert group.status_code == 201, group.text
-    created = group.json()
-    assert created["title"] == "Design crew"
-    assert created["initials"] == "DC"
-    assert created["is_group"] is True
-    assert "Bob Singh" in created["subtitle"]
-    assert "Cara Diaz" in created["subtitle"]
+    still_unread = client.get("/api/conversations", headers=_auth(super_token))
+    assert still_unread.json()[0]["unread"] == 3
 
     client.post(
-        f"/api/conversations/{created['id']}/messages",
-        headers=_auth(cara_token),
-        json={"text": "Let's review the palette tomorrow."},
+        f"/api/conversations/{other.json()[0]['id']}/messages",
+        headers=_auth(riley_token),
+        json={"text": "Where is the palette guide?"},
     )
-    detail = client.get(f"/api/conversations/{created['id']}", headers=_auth(alice_token))
-    assert detail.status_code == 200
-    roster = {member["display_name"] for member in detail.json()["members"]}
-    assert roster == {"Alice Nguyen", "Bob Singh", "Cara Diaz"}
-    assert detail.json()["unread"] == 1
-    assert detail.json()["latest"]["sender_name"] == "Cara Diaz"
+    listed = client.get("/api/conversations", headers=_auth(super_token), params={"q": "palette"})
+    assert [item["title"] for item in listed.json()] == ["Riley Park"]
 
-    listed = client.get("/api/conversations", headers=_auth(alice_token), params={"q": "palette"})
-    assert [item["id"] for item in listed.json()] == [created["id"]]
-
-    missing_title = client.post(
-        "/api/conversations",
-        headers=_auth(alice_token),
-        json={"member_ids": [bob["id"], cara["id"]]},
-    )
-    assert missing_title.status_code == 422
+    people = client.get("/api/users", headers=_auth(sam_token))
+    assert people.status_code == 404
+    direct = client.post("/api/conversations", headers=_auth(sam_token), json={"member_ids": [1]})
+    assert direct.status_code == 405
