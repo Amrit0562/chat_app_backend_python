@@ -25,6 +25,12 @@ class Settings(BaseSettings):
     jwt_secret_key: str = "dev-only-change-me"
     jwt_algorithm: str = "HS256"
     access_token_expire_minutes: int = 30
+    public_base_url: str = "http://127.0.0.1:8000"
+    fairlead_url: str = ""
+    fairlead_server_key: str = ""
+    fairlead_webhook_secret: str = ""
+    fairlead_upload_ttl_minutes: int = 15
+    fairlead_upload_max_bytes: int = 100 * 1024 * 1024
 
     def sqlalchemy_url(self) -> str:
         engine = self.db_engine.strip().lower()

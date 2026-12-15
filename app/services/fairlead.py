@@ -1,0 +1,386 @@
+import hashlib
+import hmac
+import logging
+import mimetypes
+import re
+import time
+import uuid
+from pathlib import Path
+from urllib.parse import quote
+
+import httpx
+from fastapi import HTTPException, status
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+
+from app.core.config import ROOT, settings
+from app.models.fairlead import FairleadChannel, FairleadEvent, FairleadMember, FairleadMessage, FairleadUpload
+from app.models.user import User
+
+logger = logging.getLogger("uvicorn.error")
+
+STORAGE_DIR = ROOT / "storage" / "fairlead"
+CHANNEL_ID = re.compile(r"^[A-Za-z0-9]+$")
+FILE_ID = re.compile(r"^[0-9a-fA-F-]{36}$")
+FILE_REFERENCE = re.compile(r"^([A-Za-z0-9]+)/([0-9a-fA-F-]{36})$")
+MEDIA_TYPES = {"image", "audio", "video", "file"}
+HISTORY_MAX = 100
+
+
+class FairleadError(Exception):
+    pass
+
+
+def signature_valid(secret: str, header: str | None, body: bytes, *, now: int | None = None, tolerance: int = 300) -> bool:
+    if not secret or not header:
+        return False
+    parts: dict[str, str] = {}
+    for piece in header.split(","):
+        key, _, value = piece.partition("=")
+        if key and value:
+            parts[key] = value
+    timestamp = parts.get("t")
+    given = parts.get("v1")
+    if timestamp is None or not timestamp.isdigit() or given is None or len(given) != 64:
+        return False
+    try:
+        int(given, 16)
+    except ValueError:
+        return False
+    current = int(time.time()) if now is None else now
+    if abs(current - int(timestamp)) > tolerance:
+        return False
+    expected = hmac.new(secret.encode(), f"{timestamp}.".encode() + body, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(expected, given.lower())
+
+
+def _signing_key() -> bytes:
+    return settings.jwt_secret_key.encode()
+
+
+def _file_signature(method: str, channel: str, file_id: str, expires: int) -> str:
+    message = f"{method}\n{channel}/{file_id}\n{expires}".encode()
+    return hmac.new(_signing_key(), message, hashlib.sha256).hexdigest()
+
+
+def file_signature_valid(method: str, channel: str, file_id: str, expires: int, signature: str) -> bool:
+    if expires < int(time.time()):
+        return False
+    expected = _file_signature(method, channel, file_id, expires)
+    return hmac.compare_digest(expected, signature)
+
+
+def _signed_file_url(kind: str, method: str, channel: str, file_id: str) -> str:
+    expires = int(time.time()) + settings.fairlead_upload_ttl_minutes * 60
+    signature = _file_signature(method, channel, file_id, expires)
+    base = settings.public_base_url.rstrip("/")
+    return f"{base}/fairlead/{kind}/{quote(channel)}/{quote(file_id)}?expires={expires}&signature={signature}"
+
+
+def receive_event(db: Session, envelope: dict) -> None:
+    event_id = envelope.get("id")
+    event_name = envelope.get("event")
+    if not isinstance(event_id, str) or not event_id or len(event_id) > 64 or not isinstance(event_name, str) or not event_name:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="A Fairlead event needs an id and an event name.")
+    if db.get(FairleadEvent, event_id) is not None:
+        return
+    data = envelope.get("data")
+    if not isinstance(data, dict):
+        data = {}
+    try:
+        db.add(FairleadEvent(id=event_id, event=event_name))
+        _apply(db, event_name, data)
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        if db.get(FairleadEvent, event_id) is None:
+            raise
+    except HTTPException:
+        db.rollback()
+        raise
+
+
+def _apply(db: Session, event_name: str, data: dict) -> None:
+    if event_name == "message.created":
+        _store_message(db, data)
+    elif event_name == "message.deleted":
+        _delete_message(db, data)
+    elif event_name == "channel.created":
+        _require_channel(db, data.get("channel"), "channel.created needs a channel id.")
+    elif event_name == "member.added":
+        _add_member(db, data)
+    elif event_name == "member.removed":
+        _remove_member(db, data)
+    elif event_name == "read.updated":
+        _update_read(db, data)
+
+
+def _store_message(db: Session, data: dict) -> None:
+    message = data.get("message")
+    if (
+        not isinstance(message, dict)
+        or not isinstance(message.get("id"), str)
+        or not message["id"]
+        or not isinstance(message.get("channel_id"), str)
+        or not message["channel_id"]
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="message.created needs a message id and a channel id.",
+        )
+    channel = data.get("channel")
+    _remember_channel(db, channel if isinstance(channel, dict) else {}, message["channel_id"])
+    existing = db.get(FairleadMessage, message["id"])
+    previous = existing.payload if existing is not None and isinstance(existing.payload, dict) else {}
+    payload = {
+        "id": message["id"],
+        "channel_id": message["channel_id"],
+        "type": message["type"] if isinstance(message.get("type"), str) else "text",
+        "text": message["text"] if "text" in message else previous.get("text"),
+        "attachment": message.get("attachment"),
+        "file_reference": message.get("file_reference"),
+        "sender": message.get("sender") if isinstance(message.get("sender"), dict) else None,
+        "reply_to_id": message.get("reply_to_id"),
+        "metadata": message.get("metadata"),
+        "client_message_id": message.get("client_message_id"),
+        "created_at": message.get("created_at"),
+    }
+    if existing is None:
+        db.add(FairleadMessage(id=message["id"], channel_id=message["channel_id"], payload=payload))
+    else:
+        existing.channel_id = message["channel_id"]
+        existing.payload = payload
+
+
+def _delete_message(db: Session, data: dict) -> None:
+    message_id = data.get("message_id")
+    if not isinstance(message_id, str) or not message_id:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="message.deleted needs a message id.")
+    row = db.get(FairleadMessage, message_id)
+    if row is not None:
+        db.delete(row)
+
+
+def _member_keys(db: Session, data: dict, detail: str) -> tuple[str, str]:
+    channel = data.get("channel")
+    channel = channel if isinstance(channel, dict) else {}
+    channel_id = channel.get("id")
+    user_id = data.get("user_id")
+    if not isinstance(channel_id, str) or not channel_id or not isinstance(user_id, str) or not user_id:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=detail)
+    _remember_channel(db, channel)
+    return channel_id, user_id
+
+
+def _add_member(db: Session, data: dict) -> None:
+    channel_id, user_id = _member_keys(db, data, "member.added needs a channel id and a user id.")
+    member = db.scalar(
+        select(FairleadMember).where(FairleadMember.channel_id == channel_id, FairleadMember.user_id == user_id)
+    )
+    if member is None:
+        member = FairleadMember(channel_id=channel_id, user_id=user_id)
+        db.add(member)
+    if isinstance(data.get("role"), str):
+        member.role = data["role"]
+
+
+def _remove_member(db: Session, data: dict) -> None:
+    channel_id, user_id = _member_keys(db, data, "member.removed needs a channel id and a user id.")
+    member = db.scalar(
+        select(FairleadMember).where(FairleadMember.channel_id == channel_id, FairleadMember.user_id == user_id)
+    )
+    if member is not None:
+        db.delete(member)
+
+
+def _update_read(db: Session, data: dict) -> None:
+    channel_id, user_id = _member_keys(db, data, "read.updated needs a channel id, a user id, and a message id.")
+    message_id = data.get("message_id")
+    if not isinstance(message_id, str) or not message_id:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="read.updated needs a channel id, a user id, and a message id.",
+        )
+    member = db.scalar(
+        select(FairleadMember).where(FairleadMember.channel_id == channel_id, FairleadMember.user_id == user_id)
+    )
+    if member is None:
+        member = FairleadMember(channel_id=channel_id, user_id=user_id)
+        db.add(member)
+    if member.last_read_message_id is None or message_id > member.last_read_message_id:
+        member.last_read_message_id = message_id
+
+
+def _require_channel(db: Session, channel: object, detail: str) -> None:
+    if not isinstance(channel, dict) or not isinstance(channel.get("id"), str) or not channel["id"]:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=detail)
+    _remember_channel(db, channel)
+
+
+def _remember_channel(db: Session, channel: dict, fallback_id: str | None = None) -> None:
+    channel_id = channel.get("id", fallback_id)
+    if not isinstance(channel_id, str) or not channel_id:
+        return
+    row = db.get(FairleadChannel, channel_id)
+    if row is None:
+        row = FairleadChannel(id=channel_id)
+        db.add(row)
+    if "external_id" in channel:
+        external_id = channel["external_id"]
+        row.external_id = external_id if isinstance(external_id, str) else None
+    if isinstance(channel.get("name"), str):
+        row.name = channel["name"]
+
+
+def history_page(db: Session, body: dict) -> dict:
+    channel_id = body.get("channel_id")
+    if not isinstance(channel_id, str) or not channel_id:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="History needs a channel id.")
+    direction = body.get("direction", "before")
+    if direction not in {"before", "after"}:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="History direction must be before or after.")
+    cursor = body.get("cursor")
+    if cursor is not None and not isinstance(cursor, str):
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="History cursor must be a message id.")
+    limit = body.get("limit", 50)
+    if isinstance(limit, bool) or not isinstance(limit, int):
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="History limit must be a number.")
+    limit = max(1, min(limit, HISTORY_MAX))
+    query = select(FairleadMessage).where(FairleadMessage.channel_id == channel_id)
+    if direction == "after":
+        if isinstance(cursor, str):
+            query = query.where(FairleadMessage.id > cursor)
+        rows = list(db.scalars(query.order_by(FairleadMessage.id).limit(limit + 1)))
+        has_more = len(rows) > limit
+        rows = rows[:limit]
+    else:
+        if isinstance(cursor, str):
+            query = query.where(FairleadMessage.id < cursor)
+        rows = list(db.scalars(query.order_by(FairleadMessage.id.desc()).limit(limit + 1)))
+        has_more = len(rows) > limit
+        rows = list(reversed(rows[:limit]))
+    return {"data": [_with_download_url(row.payload) for row in rows], "has_more": has_more}
+
+
+def _with_download_url(payload: dict) -> dict:
+    body = dict(payload)
+    reference = body.get("file_reference")
+    if isinstance(reference, str) and FILE_REFERENCE.fullmatch(reference):
+        channel, file_id = reference.split("/", 1)
+        body["download_url"] = _signed_file_url("files", "GET", channel, file_id)
+    return body
+
+
+def issue_upload(db: Session, body: dict) -> dict:
+    channel_id = body.get("channel_id")
+    media_type = body.get("type")
+    size = body.get("size_bytes")
+    name = body.get("name")
+    if not isinstance(channel_id, str) or CHANNEL_ID.fullmatch(channel_id) is None:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Media needs a channel id.")
+    if media_type not in MEDIA_TYPES:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Media type must be image, audio, video, or file.")
+    if isinstance(size, bool) or not isinstance(size, int) or size < 1 or size > settings.fairlead_upload_max_bytes:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Media needs a file size this app can store.")
+    if name is not None and not isinstance(name, str):
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Media name must be a string.")
+    file_id = str(uuid.uuid4())
+    reference = f"{channel_id}/{file_id}"
+    db.add(
+        FairleadUpload(
+            file_reference=reference,
+            channel_id=channel_id,
+            type=media_type,
+            size_bytes=size,
+            name=_safe_name(name),
+        )
+    )
+    db.commit()
+    return {
+        "upload_url": _signed_file_url("uploads", "PUT", channel_id, file_id),
+        "file_reference": reference,
+    }
+
+
+def _safe_name(name: str | None) -> str | None:
+    if name is None:
+        return None
+    base = Path(name.replace("\\", "/")).name
+    if base in {"", ".", ".."} or len(base) > 255:
+        return None
+    return base
+
+
+def store_upload(db: Session, channel: str, file_id: str, content: bytes) -> None:
+    upload = db.get(FairleadUpload, f"{channel}/{file_id}")
+    if upload is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Upload slot not found.")
+    if len(content) != upload.size_bytes:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="The upload size does not match the slot.")
+    path = STORAGE_DIR / channel / file_id
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(content)
+
+
+def stored_file(db: Session, channel: str, file_id: str) -> tuple[Path, str | None, str]:
+    upload = db.get(FairleadUpload, f"{channel}/{file_id}")
+    path = STORAGE_DIR / channel / file_id
+    if upload is None or not path.is_file():
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="File not found.")
+    media_type = mimetypes.guess_type(upload.name or "")[0] or "application/octet-stream"
+    return path, upload.name, media_type
+
+
+def issue_user_token(user: User) -> dict | None:
+    if not settings.fairlead_server_key or not settings.fairlead_url:
+        return None
+    payload = {
+        "user_id": str(user.id),
+        "display_name": user.display_name,
+        "role": user.role,
+    }
+    url = settings.fairlead_url.rstrip("/") + "/api/v1/server/tokens"
+    try:
+        response = httpx.post(
+            url,
+            json=payload,
+            headers={"Authorization": f"Bearer {settings.fairlead_server_key}", "Accept": "application/json"},
+            timeout=5,
+        )
+    except httpx.HTTPError as error:
+        raise FairleadError("Fairlead did not accept the token request.") from error
+    if response.status_code >= 400:
+        logger.warning("Fairlead token request failed: %s %s", response.status_code, response.text[:300])
+        raise FairleadError("Fairlead did not accept the token request.")
+    body = response.json()
+    token = body.get("token")
+    if not isinstance(token, str) or not token:
+        raise FairleadError("Fairlead did not return a token.")
+    expires_at = body.get("expires_at")
+    return {"token": token, "expires_at": expires_at if isinstance(expires_at, str) else None}
+
+
+def register_company_urls() -> None:
+    if not settings.fairlead_server_key or not settings.fairlead_url or not settings.public_base_url:
+        return
+    base = settings.public_base_url.rstrip("/")
+    url = settings.fairlead_url.rstrip("/") + "/api/v1/server/settings"
+    try:
+        response = httpx.patch(
+            url,
+            json={
+                "webhook_url": f"{base}/fairlead/webhook",
+                "history_url": f"{base}/fairlead/history",
+                "media_url": f"{base}/fairlead/media",
+            },
+            headers={"Authorization": f"Bearer {settings.fairlead_server_key}", "Accept": "application/json"},
+            timeout=5,
+        )
+    except httpx.HTTPError:
+        logger.warning("Could not register Fairlead webhook, history, and media URLs.")
+        return
+    if response.status_code >= 400:
+        logger.warning("Fairlead settings were not updated: %s", response.status_code)
+        return
+    logger.info("Registered Fairlead webhook, history, and media URLs.")

@@ -9,7 +9,9 @@ import app.models  # noqa: F401  (registers tables)
 from app.api.admin import router as admin_router
 from app.api.auth import router as auth_router
 from app.api.chats import router as chats_router
+from app.api.fairlead import router as fairlead_router
 from app.db.database import Base, SessionLocal, engine, rebuild_legacy_direct_chats
+from app.services.fairlead import register_company_urls
 from app.services.seed import seed_super_admin
 
 LOGIN_PAGE = Path(__file__).resolve().parent / "static" / "admin.html"
@@ -24,6 +26,7 @@ async def lifespan(_app: FastAPI):
         seed_super_admin(db)
     finally:
         db.close()
+    register_company_urls()
     yield
 
 
@@ -45,6 +48,10 @@ app = FastAPI(
             "name": "admin",
             "description": "User administration. Changing roles requires super_admin or master_admin.",
         },
+        {
+            "name": "fairlead",
+            "description": "Endpoints Fairlead calls to store messages, read history, and move files.",
+        },
     ],
 )
 
@@ -59,6 +66,7 @@ app.add_middleware(
 app.include_router(auth_router)
 app.include_router(chats_router)
 app.include_router(admin_router)
+app.include_router(fairlead_router)
 
 
 @app.get("/", include_in_schema=False)

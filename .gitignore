@@ -15,5 +15,6 @@ htmlcov/
 *.db-journal
 *.db-wal
 *.db-shm
+storage/
 .env.example
 requirements.txt

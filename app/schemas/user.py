@@ -29,11 +29,17 @@ class AdminUserOut(UserPublic):
     can_change_role: bool
 
 
+class FairleadSession(BaseModel):
+    token: str
+    expires_at: str | None = None
+
+
 class TokenResponse(BaseModel):
     access_token: str
     token_type: str = "bearer"
     expires_in: int
     user: UserPublic
+    fairlead: FairleadSession | None = None
 
 
 class RegisterRequest(BaseModel):
