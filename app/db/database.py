@@ -39,7 +39,7 @@ def rebuild_legacy_direct_chats() -> None:
 
     from sqlalchemy import inspect
 
-    from app.models.chat import Conversation, ConversationMember, Message
+    from app.models.chat import Conversation, ConversationMember, Message, MessageFile
 
     inspector = inspect(engine)
     if not inspector.has_table("conversations"):
@@ -47,6 +47,8 @@ def rebuild_legacy_direct_chats() -> None:
     columns = {column["name"] for column in inspector.get_columns("conversations")}
     if "user_id" in columns:
         return
+    # message_files points at messages, so it has to go first or MySQL rejects the drop.
+    MessageFile.__table__.drop(bind=engine, checkfirst=True)
     Message.__table__.drop(bind=engine, checkfirst=True)
     ConversationMember.__table__.drop(bind=engine, checkfirst=True)
     Conversation.__table__.drop(bind=engine, checkfirst=True)
