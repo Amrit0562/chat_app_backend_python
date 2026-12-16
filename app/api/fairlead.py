@@ -1,7 +1,7 @@
 import json
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import Response
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
@@ -87,7 +87,8 @@ def download_file(
     expires: int,
     signature: str,
     db: Session = Depends(get_db),
-) -> FileResponse:
+) -> Response:
     _file_access("GET", channel, file_id, expires, signature)
-    path, name, media_type = stored_file(db, channel, file_id)
-    return FileResponse(path, media_type=media_type, filename=name)
+    content, name, media_type = stored_file(db, channel, file_id)
+    headers = {"Content-Disposition": f'inline; filename="{name}"'} if name else None
+    return Response(content, media_type=media_type, headers=headers)

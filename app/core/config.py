@@ -31,6 +31,12 @@ class Settings(BaseSettings):
     fairlead_webhook_secret: str = ""
     fairlead_upload_ttl_minutes: int = 15
     fairlead_upload_max_bytes: int = 100 * 1024 * 1024
+    do_spaces_access_key_id: str = ""
+    do_spaces_secret_access_key: str = ""
+    do_spaces_region: str = "blr1"
+    do_spaces_bucket: str = "bkp-v1"
+    do_spaces_endpoint: str = "https://blr1.digitaloceanspaces.com"
+    do_spaces_prefix: str = "bkp-v1/chat_app"
 
     def sqlalchemy_url(self) -> str:
         engine = self.db_engine.strip().lower()

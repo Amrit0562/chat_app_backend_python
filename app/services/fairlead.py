@@ -17,6 +17,7 @@ from sqlalchemy.orm import Session
 from app.core.config import ROOT, settings
 from app.models.fairlead import FairleadChannel, FairleadEvent, FairleadMember, FairleadMessage, FairleadUpload
 from app.models.user import User
+from app.services import spaces
 
 logger = logging.getLogger("uvicorn.error")
 
@@ -318,18 +319,30 @@ def store_upload(db: Session, channel: str, file_id: str, content: bytes) -> Non
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Upload slot not found.")
     if len(content) != upload.size_bytes:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="The upload size does not match the slot.")
+    media_type = mimetypes.guess_type(upload.name or "")[0] or "application/octet-stream"
+    if spaces.configured():
+        spaces.put_bytes(channel, file_id, content, media_type)
+        return
     path = STORAGE_DIR / channel / file_id
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(content)
 
 
-def stored_file(db: Session, channel: str, file_id: str) -> tuple[Path, str | None, str]:
+def stored_file(db: Session, channel: str, file_id: str) -> tuple[bytes, str | None, str]:
     upload = db.get(FairleadUpload, f"{channel}/{file_id}")
-    path = STORAGE_DIR / channel / file_id
-    if upload is None or not path.is_file():
+    if upload is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="File not found.")
     media_type = mimetypes.guess_type(upload.name or "")[0] or "application/octet-stream"
-    return path, upload.name, media_type
+    if spaces.configured():
+        try:
+            content = spaces.get_bytes(channel, file_id)
+        except spaces.MissingObject:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="File not found.") from None
+        return content, upload.name, media_type
+    path = STORAGE_DIR / channel / file_id
+    if not path.is_file():
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="File not found.")
+    return path.read_bytes(), upload.name, media_type
 
 
 def issue_user_token(user: User) -> dict | None:

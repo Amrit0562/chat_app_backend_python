@@ -102,6 +102,63 @@ def test_media_upload_and_download(client):
     assert downloaded.content == b"hello"
 
 
+def test_message_files_are_stored_in_spaces(client, monkeypatch):
+    settings.fairlead_webhook_secret = SECRET
+    settings.public_base_url = "http://127.0.0.1:8000"
+    settings.do_spaces_access_key_id = "key"
+    settings.do_spaces_secret_access_key = "secret"
+    settings.do_spaces_bucket = "bkp-v1"
+    settings.do_spaces_endpoint = "https://blr1.digitaloceanspaces.com"
+    settings.do_spaces_prefix = "bkp-v1/chat_app"
+    stored: dict[str, bytes] = {}
+
+    def put_bytes(channel: str, file_id: str, content: bytes, content_type: str) -> None:
+        assert content_type == "text/plain"
+        stored[f"bkp-v1/chat_app/{channel}/{file_id}"] = content
+
+    def get_bytes(channel: str, file_id: str) -> bytes:
+        return stored[f"bkp-v1/chat_app/{channel}/{file_id}"]
+
+    monkeypatch.setattr("app.services.spaces.put_bytes", put_bytes)
+    monkeypatch.setattr("app.services.spaces.get_bytes", get_bytes)
+    reserved = _post(
+        client,
+        "/fairlead/media",
+        {"channel_id": "space1", "type": "file", "size_bytes": 5, "name": "clip.txt"},
+    )
+    assert reserved.status_code == 200, reserved.text
+    slot = reserved.json()
+    parsed = urlparse(slot["upload_url"])
+    uploaded = client.put(f"{parsed.path}?{parsed.query}", content=b"hello")
+    assert uploaded.status_code == 204, uploaded.text
+    assert list(stored) == [f"bkp-v1/chat_app/{slot['file_reference']}"]
+    saved = _post(
+        client,
+        "/fairlead/webhook",
+        {
+            "id": "evt_space_1",
+            "event": "message.created",
+            "data": {
+                "message": {
+                    "id": "msgspace",
+                    "channel_id": "space1",
+                    "type": "file",
+                    "file_reference": slot["file_reference"],
+                }
+            },
+        },
+    )
+    assert saved.status_code == 204, saved.text
+    history = _post(client, "/fairlead/history", {"channel_id": "space1"}).json()
+    download_url = next(item["download_url"] for item in history["data"] if item["id"] == "msgspace")
+    parsed_download = urlparse(download_url)
+    downloaded = client.get(f"{parsed_download.path}?{parsed_download.query}")
+    assert downloaded.status_code == 200
+    assert downloaded.content == b"hello"
+    settings.do_spaces_access_key_id = ""
+    settings.do_spaces_secret_access_key = ""
+
+
 def test_login_still_works_when_fairlead_is_not_configured(client):
     settings.fairlead_server_key = ""
     settings.fairlead_url = ""
