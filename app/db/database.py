@@ -54,3 +54,17 @@ def rebuild_legacy_direct_chats() -> None:
     logging.getLogger("uvicorn.error").warning(
         "Rebuilt chat tables so each user has one platform thread. Previous direct chats were removed."
     )
+
+
+def ensure_message_delete_column() -> None:
+    """Add soft-delete to messages that were created before files were stored."""
+    from sqlalchemy import inspect, text
+
+    inspector = inspect(engine)
+    if not inspector.has_table("messages"):
+        return
+    columns = {column["name"] for column in inspector.get_columns("messages")}
+    if "deleted_at" in columns:
+        return
+    with engine.begin() as connection:
+        connection.execute(text("ALTER TABLE messages ADD COLUMN deleted_at DATETIME"))

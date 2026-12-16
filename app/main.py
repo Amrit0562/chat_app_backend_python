@@ -10,7 +10,7 @@ from app.api.admin import router as admin_router
 from app.api.auth import router as auth_router
 from app.api.chats import router as chats_router
 from app.api.fairlead import router as fairlead_router
-from app.db.database import Base, SessionLocal, engine, rebuild_legacy_direct_chats
+from app.db.database import Base, SessionLocal, engine, ensure_message_delete_column, rebuild_legacy_direct_chats
 from app.services.fairlead import register_company_urls
 from app.services.seed import seed_super_admin
 
@@ -21,6 +21,7 @@ LOGIN_PAGE = Path(__file__).resolve().parent / "static" / "admin.html"
 async def lifespan(_app: FastAPI):
     Base.metadata.create_all(bind=engine)
     rebuild_legacy_direct_chats()
+    ensure_message_delete_column()
     db = SessionLocal()
     try:
         seed_super_admin(db)

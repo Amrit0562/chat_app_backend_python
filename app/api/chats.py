@@ -1,11 +1,22 @@
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, File, Form, Query, UploadFile, status
+from fastapi.responses import Response
 from sqlalchemy.orm import Session
 
 from app.core.deps import get_current_user
 from app.db.database import get_db
 from app.models import User
-from app.schemas.chat import ConversationOut, MessageOut, MessagePage, SendMessageRequest
-from app.services.chats import get_conversation, list_conversations, list_messages, mark_read, send_message
+from app.schemas.chat import ConversationOut, MessageFileOut, MessageOut, MessagePage, SendMessageRequest
+from app.services.chats import (
+    delete_message,
+    get_conversation,
+    list_conversations,
+    list_files,
+    list_messages,
+    mark_read,
+    read_file,
+    send_file,
+    send_message,
+)
 
 router = APIRouter(prefix="/api/conversations", tags=["chats"])
 
@@ -56,6 +67,72 @@ def post_message(
     db: Session = Depends(get_db),
 ) -> MessageOut:
     return send_message(db, user, conversation_id, body.text)
+
+
+@router.post(
+    "/{conversation_id}/messages/files",
+    response_model=MessageOut,
+    status_code=201,
+    summary="Send a file or media item on a support thread",
+)
+async def post_file(
+    conversation_id: int,
+    file: UploadFile = File(),
+    text: str = Form(""),
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> MessageOut:
+    return send_file(
+        db,
+        user,
+        conversation_id,
+        filename=file.filename,
+        content_type=file.content_type,
+        content=await file.read(),
+        text=text,
+    )
+
+
+@router.get(
+    "/{conversation_id}/files",
+    response_model=list[MessageFileOut],
+    summary="Files stored for a support thread, including ones marked deleted",
+)
+def read_files(
+    conversation_id: int,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> list[MessageFileOut]:
+    return list_files(db, user, conversation_id)
+
+
+@router.get(
+    "/{conversation_id}/files/{file_id}",
+    summary="Download a file stored on a support thread",
+)
+def download_message_file(
+    conversation_id: int,
+    file_id: int,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> Response:
+    content, stored = read_file(db, user, conversation_id, file_id)
+    headers = {"Content-Disposition": f'inline; filename="{stored.name}"'} if stored.name else None
+    return Response(content, media_type=stored.content_type, headers=headers)
+
+
+@router.delete(
+    "/{conversation_id}/messages/{message_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    summary="Mark a support message and its files deleted",
+)
+def remove_message(
+    conversation_id: int,
+    message_id: int,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> None:
+    delete_message(db, user, conversation_id, message_id)
 
 
 @router.post(

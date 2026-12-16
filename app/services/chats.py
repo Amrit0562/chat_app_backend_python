@@ -1,14 +1,19 @@
+import mimetypes
+import uuid
 from datetime import datetime, timezone
+from pathlib import Path
 
 from fastapi import HTTPException, status
 from sqlalchemy import and_, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
+from app.core.config import settings
 from app.core.roles import DASHBOARD_ROLES, UserRole
-from app.models.chat import Conversation, ConversationMember, Message
+from app.models.chat import Conversation, ConversationMember, Message, MessageFile
 from app.models.user import User
-from app.schemas.chat import ConversationOut, MessageOut, MessagePage
+from app.schemas.chat import ConversationOut, MessageFileOut, MessageOut, MessagePage
+from app.services import spaces
 
 PLATFORM_NAME = "Platform Admin"
 PLATFORM_SUBTITLE = "Support"
@@ -63,13 +68,27 @@ def _sender_name(message: Message, actor: User) -> str:
     return PLATFORM_NAME
 
 
+def to_file(stored: MessageFile) -> MessageFileOut:
+    return MessageFileOut(
+        id=stored.id,
+        type=stored.type,
+        name=stored.name,
+        content_type=stored.content_type,
+        size_bytes=stored.size_bytes,
+        url=stored.url,
+        deleted_at=stored.deleted_at,
+    )
+
+
 def to_message(message: Message, actor: User) -> MessageOut:
+    files = [to_file(stored) for stored in message.files if stored.deleted_at is None]
     return MessageOut(
         id=message.id,
         text=message.text,
         is_mine=message.sender_id == actor.id,
         sent_at=message.created_at,
         sender_name=_sender_name(message, actor),
+        files=files,
     )
 
 
@@ -136,13 +155,22 @@ def _require_visible(db: Session, actor: User, conversation_id: int) -> Conversa
     raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Chat not found")
 
 
+def _visible_messages():
+    return Message.deleted_at.is_(None)
+
+
+def _with_files(stmt):
+    return stmt.options(selectinload(Message.sender), selectinload(Message.files))
+
+
 def _latest_message(db: Session, conversation_id: int) -> Message | None:
     return db.scalar(
-        select(Message)
-        .where(Message.conversation_id == conversation_id)
-        .options(selectinload(Message.sender))
-        .order_by(Message.id.desc())
-        .limit(1)
+        _with_files(
+            select(Message)
+            .where(Message.conversation_id == conversation_id, _visible_messages())
+            .order_by(Message.id.desc())
+            .limit(1)
+        )
     )
 
 
@@ -153,14 +181,14 @@ def _latest_by_conversation(db: Session, conversation_ids: list[int]) -> dict[in
         conversation_id: message_id
         for conversation_id, message_id in db.execute(
             select(Message.conversation_id, func.max(Message.id))
-            .where(Message.conversation_id.in_(conversation_ids))
+            .where(Message.conversation_id.in_(conversation_ids), _visible_messages())
             .group_by(Message.conversation_id)
         ).all()
     }
     if not latest_ids:
         return {}
     messages = db.scalars(
-        select(Message).where(Message.id.in_(latest_ids.values())).options(selectinload(Message.sender))
+        _with_files(select(Message).where(Message.id.in_(latest_ids.values())))
     ).all()
     return {message.conversation_id: message for message in messages}
 
@@ -179,6 +207,7 @@ def _unread_by_conversation(db: Session, actor_id: int, conversation_ids: list[i
         )
         .where(
             Message.conversation_id.in_(conversation_ids),
+            _visible_messages(),
             Message.sender_id != actor_id,
             Message.id > func.coalesce(ConversationMember.last_read_message_id, 0),
         )
@@ -246,7 +275,9 @@ def list_conversations(db: Session, actor: User, query: str | None) -> list[Conv
     if actor.role == UserRole.USER.value:
         conversations = [ensure_user_thread(db, actor)]
     elif _is_staff(actor):
-        has_message = select(Message.id).where(Message.conversation_id == Conversation.id).exists()
+        has_message = (
+            select(Message.id).where(Message.conversation_id == Conversation.id, _visible_messages()).exists()
+        )
         conversations = list(
             db.scalars(
                 select(Conversation)
@@ -305,9 +336,7 @@ def list_messages(
 ) -> MessagePage:
     _require_visible(db, actor, conversation_id)
     stmt = (
-        select(Message)
-        .where(Message.conversation_id == conversation_id)
-        .options(selectinload(Message.sender))
+        _with_files(select(Message).where(Message.conversation_id == conversation_id, _visible_messages()))
         .order_by(Message.id.desc())
         .limit(limit + 1)
     )
@@ -336,7 +365,136 @@ def send_message(db: Session, actor: User, conversation_id: int, text: str) -> M
     db.commit()
     db.refresh(message)
     message.sender = actor
+    message.files = []
     return to_message(message, actor)
+
+
+def _file_kind(content_type: str) -> str:
+    if content_type.startswith("image/"):
+        return "image"
+    if content_type.startswith("audio/"):
+        return "audio"
+    if content_type.startswith("video/"):
+        return "video"
+    return "file"
+
+
+def _safe_filename(name: str | None) -> str | None:
+    if not name:
+        return None
+    base = Path(name.replace("\\", "/")).name
+    if base in {"", ".", ".."} or len(base) > 255:
+        return None
+    return base
+
+
+def send_file(
+    db: Session,
+    actor: User,
+    conversation_id: int,
+    *,
+    filename: str | None,
+    content_type: str | None,
+    content: bytes,
+    text: str,
+) -> MessageOut:
+    if not spaces.configured():
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="File storage is not configured.")
+    if not content:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Choose a file to send.")
+    if len(content) > settings.fairlead_upload_max_bytes:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="That file is too large to store.")
+    conversation = _require_visible(db, actor, conversation_id)
+    safe_name = _safe_filename(filename)
+    media_type = content_type or mimetypes.guess_type(safe_name or "")[0] or "application/octet-stream"
+    caption = text.strip()
+    if len(caption) > 4000:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Message is too long")
+    file_id = str(uuid.uuid4())
+    key = spaces.storage_key(f"messages/{conversation.id}/{file_id}")
+    spaces.put_object(key, content, media_type)
+    now = _utcnow()
+    message = Message(
+        conversation_id=conversation.id,
+        sender_id=actor.id,
+        text=caption,
+        created_at=now,
+    )
+    conversation.updated_at = now
+    db.add(message)
+    db.flush()
+    stored = MessageFile(
+        message_id=message.id,
+        type=_file_kind(media_type),
+        name=safe_name,
+        content_type=media_type,
+        size_bytes=len(content),
+        object_key=key,
+        url=spaces.public_url(key),
+        created_at=now,
+    )
+    db.add(stored)
+    db.flush()
+    _mark_read_through(db, conversation, actor.id, message.id)
+    db.commit()
+    message.sender = actor
+    message.files = [stored]
+    return to_message(message, actor)
+
+
+def list_files(db: Session, actor: User, conversation_id: int) -> list[MessageFileOut]:
+    _require_visible(db, actor, conversation_id)
+    rows = list(
+        db.scalars(
+            select(MessageFile)
+            .join(Message, Message.id == MessageFile.message_id)
+            .where(Message.conversation_id == conversation_id)
+            .order_by(MessageFile.id)
+        ).all()
+    )
+    return [to_file(row) for row in rows]
+
+
+def delete_message(db: Session, actor: User, conversation_id: int, message_id: int) -> None:
+    conversation = _require_visible(db, actor, conversation_id)
+    message = db.scalar(
+        select(Message)
+        .where(Message.id == message_id, Message.conversation_id == conversation.id)
+        .options(selectinload(Message.files))
+    )
+    if message is None or message.deleted_at is not None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Message not found")
+    if message.sender_id != actor.id and not _is_staff(actor):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Message not found")
+    now = _utcnow()
+    message.deleted_at = now
+    for stored in message.files:
+        if stored.deleted_at is None:
+            stored.deleted_at = now
+    db.commit()
+
+
+def read_file(db: Session, actor: User, conversation_id: int, file_id: int) -> tuple[bytes, MessageFile]:
+    _require_visible(db, actor, conversation_id)
+    stored = db.scalar(
+        select(MessageFile)
+        .join(Message, Message.id == MessageFile.message_id)
+        .where(
+            MessageFile.id == file_id,
+            Message.conversation_id == conversation_id,
+            Message.deleted_at.is_(None),
+            MessageFile.deleted_at.is_(None),
+        )
+    )
+    if stored is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="File not found")
+    if not spaces.configured():
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="File storage is not configured.")
+    try:
+        content = spaces.get_object(stored.object_key)
+    except spaces.MissingObject:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="File not found") from None
+    return content, stored
 
 
 def mark_read(db: Session, actor: User, conversation_id: int) -> ConversationOut:

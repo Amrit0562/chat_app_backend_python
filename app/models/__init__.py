@@ -1,4 +1,4 @@
-from app.models.chat import Conversation, ConversationMember, Message
+from app.models.chat import Conversation, ConversationMember, Message, MessageFile
 from app.models.fairlead import (
     FairleadChannel,
     FairleadEvent,
@@ -17,5 +17,6 @@ __all__ = [
     "FairleadMessage",
     "FairleadUpload",
     "Message",
+    "MessageFile",
     "User",
 ]
