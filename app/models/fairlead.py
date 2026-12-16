@@ -11,7 +11,7 @@ def _utcnow() -> datetime:
 
 
 class FairleadEvent(Base):
-    __tablename__ = "fairlead_events"
+    __tablename__ = "delivery_events"
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
     event: Mapped[str] = mapped_column(String(64))
@@ -19,7 +19,7 @@ class FairleadEvent(Base):
 
 
 class FairleadChannel(Base):
-    __tablename__ = "fairlead_channels"
+    __tablename__ = "channels"
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
     external_id: Mapped[str | None] = mapped_column(String(191), nullable=True)
@@ -29,7 +29,7 @@ class FairleadChannel(Base):
 
 
 class FairleadMessage(Base):
-    __tablename__ = "fairlead_messages"
+    __tablename__ = "channel_messages"
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
     channel_id: Mapped[str] = mapped_column(String(64), index=True)
@@ -39,8 +39,8 @@ class FairleadMessage(Base):
 
 
 class FairleadMember(Base):
-    __tablename__ = "fairlead_members"
-    __table_args__ = (UniqueConstraint("channel_id", "user_id", name="uq_fairlead_member"),)
+    __tablename__ = "channel_members"
+    __table_args__ = (UniqueConstraint("channel_id", "user_id", name="uq_channel_member"),)
 
     id: Mapped[int] = mapped_column(primary_key=True)
     channel_id: Mapped[str] = mapped_column(String(64), index=True)
@@ -52,7 +52,7 @@ class FairleadMember(Base):
 
 
 class FairleadUpload(Base):
-    __tablename__ = "fairlead_uploads"
+    __tablename__ = "media_uploads"
 
     file_reference: Mapped[str] = mapped_column(String(128), primary_key=True)
     channel_id: Mapped[str] = mapped_column(String(64), index=True)

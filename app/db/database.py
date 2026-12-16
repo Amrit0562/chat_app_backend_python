@@ -29,6 +29,40 @@ def get_db() -> Generator[Session, None, None]:
         db.close()
 
 
+def rename_messaging_tables() -> None:
+    """Move tables that were created under the messaging vendor's name.
+
+    Startup used to call them fairlead_*. The rows belong to this app.
+    """
+    from sqlalchemy import inspect, text
+
+    renames = (
+        ("fairlead_events", "delivery_events"),
+        ("fairlead_channels", "channels"),
+        ("fairlead_messages", "channel_messages"),
+        ("fairlead_members", "channel_members"),
+        ("fairlead_uploads", "media_uploads"),
+    )
+    inspector = inspect(engine)
+    existing = set(inspector.get_table_names())
+    with engine.begin() as connection:
+        for old, new in renames:
+            if old in existing and new not in existing:
+                connection.execute(text(f"ALTER TABLE {old} RENAME TO {new}"))
+        if engine.dialect.name == "mysql":
+            index = connection.execute(
+                text(
+                    "SELECT COUNT(*) FROM information_schema.statistics "
+                    "WHERE table_schema = DATABASE() AND table_name = 'channel_members' "
+                    "AND index_name = 'uq_fairlead_member'"
+                )
+            ).scalar()
+            if index:
+                connection.execute(
+                    text("ALTER TABLE channel_members RENAME INDEX uq_fairlead_member TO uq_channel_member")
+                )
+
+
 def rebuild_legacy_direct_chats() -> None:
     """Drop chat tables left over from person-to-person threads.
 
