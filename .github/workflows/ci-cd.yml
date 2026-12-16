@@ -9,7 +9,7 @@ on:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   test:
@@ -80,3 +80,86 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+  deploy:
+    name: Deploy to server
+    needs: publish
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Start ssh-agent
+        env:
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+        run: |
+          if [ -z "$DEPLOY_SSH_KEY" ]; then
+            echo "Add DEPLOY_HOST, DEPLOY_USER, and DEPLOY_SSH_KEY to this repository's Actions secrets."
+            exit 1
+          fi
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$DEPLOY_SSH_KEY" | tr -d '\r' > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          if ! grep -q "PRIVATE KEY" ~/.ssh/deploy_key; then
+            echo "DEPLOY_SSH_KEY is not a private key. Paste the private key, not the .pub file."
+            exit 1
+          fi
+          eval "$(ssh-agent -s)"
+          echo "SSH_AUTH_SOCK=$SSH_AUTH_SOCK" >> "$GITHUB_ENV"
+          echo "SSH_AGENT_PID=$SSH_AGENT_PID" >> "$GITHUB_ENV"
+          ssh-add ~/.ssh/deploy_key
+          rm -f ~/.ssh/deploy_key
+
+      - name: Trust the server
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+        run: |
+          if [ -z "$DEPLOY_HOST" ]; then
+            echo "Add DEPLOY_HOST, DEPLOY_USER, and DEPLOY_SSH_KEY to this repository's Actions secrets."
+            exit 1
+          fi
+          mkdir -p ~/.ssh
+          ssh-keyscan -H "$DEPLOY_HOST" >> ~/.ssh/known_hosts
+
+      - name: Pull the image and restart
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_PATH: ${{ secrets.DEPLOY_PATH }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GHCR_USER: ${{ github.actor }}
+          CHAT_IMAGE: ghcr.io/${{ github.repository }}:latest
+        run: |
+          set -euo pipefail
+          if [ -z "$DEPLOY_USER" ]; then
+            echo "Add DEPLOY_HOST, DEPLOY_USER, and DEPLOY_SSH_KEY to this repository's Actions secrets."
+            exit 1
+          fi
+          target="${DEPLOY_PATH:-/var/www/chat_app}"
+          case "$target" in
+            *[!a-zA-Z0-9/_.-]*)
+              echo "DEPLOY_PATH may only contain letters, numbers, slashes, dots, underscores, and hyphens."
+              exit 1
+              ;;
+          esac
+          image=$(printf '%s' "$CHAT_IMAGE" | tr '[:upper:]' '[:lower:]')
+          user_q=$(printf '%q' "$GHCR_USER")
+          image_q=$(printf '%q' "$image")
+          token_q=$(printf '%q' "$GHCR_TOKEN")
+          target_q=$(printf '%q' "$target")
+
+          ssh "$DEPLOY_USER@$DEPLOY_HOST" "mkdir -p $target_q"
+          rsync -az docker-compose.yml scripts/deploy.sh "$DEPLOY_USER@$DEPLOY_HOST:$target/"
+          ssh "$DEPLOY_USER@$DEPLOY_HOST" "bash -s" <<EOF
+          set -euo pipefail
+          cd $target_q
+          chmod +x deploy.sh
+          export GHCR_USER=$user_q
+          export CHAT_IMAGE=$image_q
+          export GHCR_TOKEN=$token_q
+          ./deploy.sh
+          EOF
