@@ -366,6 +366,7 @@ def send_message(db: Session, actor: User, conversation_id: int, text: str) -> M
     db.refresh(message)
     message.sender = actor
     message.files = []
+    _publish(db, message)
     return to_message(message, actor)
 
 
@@ -439,7 +440,14 @@ def send_file(
     db.commit()
     message.sender = actor
     message.files = [stored]
+    _publish(db, message)
     return to_message(message, actor)
+
+
+def _publish(db: Session, message: Message) -> None:
+    from app.services.fairlead import mirror_to_panel
+
+    mirror_to_panel(db, message)
 
 
 def list_files(db: Session, actor: User, conversation_id: int) -> list[MessageFileOut]:

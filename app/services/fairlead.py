@@ -5,6 +5,7 @@ import mimetypes
 import re
 import time
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import quote
 
@@ -12,10 +13,11 @@ import httpx
 from fastapi import HTTPException, status
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, selectinload
 
 from app.core.config import ROOT, settings
-from app.models.chat import Conversation
+from app.core.roles import UserRole
+from app.models.chat import Conversation, Message, MessageFile
 from app.models.fairlead import FairleadChannel, FairleadEvent, FairleadMember, FairleadMessage, FairleadUpload
 from app.models.user import User
 from app.services import spaces
@@ -106,8 +108,10 @@ def receive_event(db: Session, envelope: dict) -> None:
 def _apply(db: Session, event_name: str, data: dict) -> None:
     if event_name == "message.created":
         _store_message(db, data)
+        _copy_panel_message(db, data)
     elif event_name == "message.deleted":
         _delete_message(db, data)
+        _delete_panel_copy(db, data)
     elif event_name == "channel.created":
         _require_channel(db, data.get("channel"), "channel.created needs a channel id.")
     elif event_name == "member.added":
@@ -262,7 +266,216 @@ def history_page(db: Session, body: dict) -> dict:
         rows = list(db.scalars(query.order_by(FairleadMessage.id.desc()).limit(limit + 1)))
         has_more = len(rows) > limit
         rows = list(reversed(rows[:limit]))
+    conversation = _conversation_for_channel(db, channel_id)
+    if conversation is not None:
+        return _conversation_history(db, conversation, direction=direction, cursor=cursor, limit=limit)
     return {"data": [_with_download_url(row.payload) for row in rows], "has_more": has_more}
+
+
+def _conversation_for_channel(db: Session, channel_id: str) -> Conversation | None:
+    conversation = db.scalar(
+        select(Conversation)
+        .where(Conversation.fairlead_channel_id == channel_id)
+        .options(selectinload(Conversation.user))
+    )
+    if conversation is not None:
+        return conversation
+    channel = db.get(FairleadChannel, channel_id)
+    if channel is None or not isinstance(channel.external_id, str) or not channel.external_id.startswith("user-"):
+        return None
+    user_key = channel.external_id.removeprefix("user-")
+    if not user_key.isdigit():
+        return None
+    return db.scalar(
+        select(Conversation).where(Conversation.user_id == int(user_key)).options(selectinload(Conversation.user))
+    )
+
+
+def _conversation_history(db: Session, conversation: Conversation, *, direction: str, cursor: str | None, limit: int) -> dict:
+    cursor_id = _native_cursor(db, cursor)
+    query = (
+        select(Message)
+        .where(Message.conversation_id == conversation.id, Message.deleted_at.is_(None))
+        .options(selectinload(Message.sender), selectinload(Message.files))
+    )
+    if direction == "after":
+        if cursor_id is not None:
+            query = query.where(Message.id > cursor_id)
+        rows = list(db.scalars(query.order_by(Message.id).limit(limit + 1)))
+        has_more = len(rows) > limit
+        rows = rows[:limit]
+    else:
+        if cursor_id is not None:
+            query = query.where(Message.id < cursor_id)
+        rows = list(db.scalars(query.order_by(Message.id.desc()).limit(limit + 1)))
+        has_more = len(rows) > limit
+        rows = list(reversed(rows[:limit]))
+    return {
+        "data": [_panel_message(conversation, message) for message in rows],
+        "has_more": has_more,
+    }
+
+
+def _native_cursor(db: Session, cursor: str | None) -> int | None:
+    if not isinstance(cursor, str) or not cursor:
+        return None
+    if cursor.startswith("native-") and cursor.removeprefix("native-").isdigit():
+        return int(cursor.removeprefix("native-"))
+    return db.scalar(select(Message.id).where(Message.fairlead_id == cursor))
+
+
+def _panel_message(conversation: Conversation, message: Message) -> dict:
+    sender = message.sender
+    body = {
+        "id": message.fairlead_id or f"native-{message.id}",
+        "channel_id": conversation.fairlead_channel_id,
+        "type": "text",
+        "text": message.text or None,
+        "sender": {
+            "id": str(message.sender_id),
+            "display_name": sender.display_name if sender is not None else "User",
+        },
+        "created_at": message.created_at.isoformat().replace("+00:00", "Z"),
+    }
+    stored = next((item for item in message.files if item.deleted_at is None), None)
+    if stored is not None:
+        body["type"] = stored.type
+        body["download_url"] = stored.url
+        body["attachment"] = {"url": stored.url, "name": stored.name}
+    return body
+
+
+def mirror_to_panel(db: Session, message: Message) -> None:
+    """Show a phone message in the sub admin's Fairlead panel."""
+    if not fairlead_configured():
+        return
+    try:
+        conversation = db.scalar(
+            select(Conversation)
+            .where(Conversation.id == message.conversation_id)
+            .options(selectinload(Conversation.user))
+        )
+        if conversation is None or conversation.user is None:
+            return
+        sub_admins = list(
+            db.scalars(
+                select(User).where(User.role == UserRole.SUB_ADMIN.value, User.is_active.is_(True)).order_by(User.id)
+            ).all()
+        )
+        channel_id = sync_support_channel(db, conversation, conversation.user, sub_admins)
+        db.commit()
+        if channel_id is None or message.files:
+            return
+        text = (message.text or "").strip()
+        if not text:
+            return
+        _server_json(
+            "POST",
+            f"/api/v1/server/channels/{quote(channel_id)}/messages",
+            {
+                "user_id": str(conversation.user_id),
+                "type": "text",
+                "text": text,
+                "client_message_id": f"native-{message.id}",
+            },
+        )
+    except Exception:
+        db.rollback()
+        logger.warning("Could not show message %s in the Fairlead panel.", message.id)
+
+
+def _copy_panel_message(db: Session, data: dict) -> None:
+    message = data.get("message")
+    if not isinstance(message, dict) or not isinstance(message.get("id"), str) or not isinstance(message.get("channel_id"), str):
+        return
+    client_message_id = message.get("client_message_id")
+    if isinstance(client_message_id, str) and client_message_id.startswith("native-"):
+        return
+    if db.scalar(select(Message.id).where(Message.fairlead_id == message["id"])) is not None:
+        return
+    conversation = _conversation_for_channel(db, message["channel_id"])
+    if conversation is None:
+        return
+    sender = _panel_sender(db, message.get("sender"), conversation)
+    if sender is None:
+        return
+    text = message.get("text") if isinstance(message.get("text"), str) else ""
+    row = Message(
+        conversation_id=conversation.id,
+        sender_id=sender.id,
+        text=text,
+        fairlead_id=message["id"],
+        created_at=_message_time(message.get("created_at")),
+    )
+    conversation.updated_at = row.created_at
+    db.add(row)
+    db.flush()
+    _copy_panel_file(db, row, message.get("file_reference"), message.get("type"))
+
+
+def _panel_sender(db: Session, sender: object, conversation: Conversation) -> User | None:
+    if isinstance(sender, dict) and isinstance(sender.get("id"), str) and sender["id"].isdigit():
+        user = db.get(User, int(sender["id"]))
+        if user is not None:
+            return user
+    return conversation.user
+
+
+def _message_time(value: object):
+    if isinstance(value, str):
+        try:
+            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError:
+            parsed = None
+        if parsed is not None:
+            return parsed
+    return datetime.now(timezone.utc)
+
+
+def _copy_panel_file(db: Session, message: Message, reference: object, media_type: object) -> None:
+    if not isinstance(reference, str) or FILE_REFERENCE.fullmatch(reference) is None:
+        return
+    channel, file_id = reference.split("/", 1)
+    try:
+        content, name, content_type = stored_file(db, channel, file_id)
+    except HTTPException:
+        return
+    kind = media_type if isinstance(media_type, str) and media_type in MEDIA_TYPES else "file"
+    if spaces.configured():
+        key = spaces.storage_key(f"messages/{message.conversation_id}/{file_id}")
+        spaces.put_object(key, content, content_type)
+        url = spaces.public_url(key)
+    else:
+        key = f"fairlead/{reference}"
+        url = _signed_file_url("files", "GET", channel, file_id)
+    db.add(
+        MessageFile(
+            message_id=message.id,
+            type=kind,
+            name=name,
+            content_type=content_type,
+            size_bytes=len(content),
+            object_key=key,
+            url=url,
+            created_at=message.created_at,
+        )
+    )
+
+
+def _delete_panel_copy(db: Session, data: dict) -> None:
+    message_id = data.get("message_id")
+    if not isinstance(message_id, str) or not message_id:
+        return
+    row = db.scalar(
+        select(Message).where(Message.fairlead_id == message_id).options(selectinload(Message.files))
+    )
+    if row is None or row.deleted_at is not None:
+        return
+    now = datetime.now(timezone.utc)
+    row.deleted_at = now
+    for stored in row.files:
+        if stored.deleted_at is None:
+            stored.deleted_at = now
 
 
 def _with_download_url(payload: dict) -> dict:

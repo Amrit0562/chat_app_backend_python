@@ -283,3 +283,122 @@ def test_opening_chat_puts_every_sub_admin_on_the_fairlead_channel(client, monke
         settings.fairlead_ws_host = ""
         settings.fairlead_ws_port = 0
         settings.fairlead_ws_scheme = "https"
+
+
+def test_phone_chats_show_in_the_panel_and_panel_replies_reach_the_phone(client, monkeypatch):
+    import hashlib
+    import hmac
+    import json
+    import time
+
+    import httpx
+
+    from app.core.config import settings
+
+    token, user = _register(client, "leila", "Leila Mensah")
+    super_token, _super = _login(client, "superadmin", "ChangeMe123!")
+    _sub_token, sub = _create_staff(client, super_token, "kofi", "Kofi Sub", "sub_admin")
+    opened = client.get("/api/conversations", headers=_auth(token))
+    thread_id = opened.json()[0]["id"]
+
+    calls: list[tuple[str, str, dict | None]] = []
+
+    class _Response:
+        def __init__(self, status_code: int, payload: dict | None = None):
+            self.status_code = status_code
+            self._payload = payload
+            self.content = b"{}" if payload is not None else b""
+            self.text = ""
+
+        def json(self):
+            return self._payload
+
+    def fake_request(method, url, **kwargs):
+        calls.append((method, url, kwargs.get("json")))
+        if method == "POST" and url.endswith("/messages"):
+            return _Response(201, {"data": {"id": "fl-text"}})
+        if method == "POST" and "/channels" in url:
+            return _Response(201, {"data": {"id": "chan-leila"}})
+        if method == "DELETE":
+            return _Response(204)
+        return _Response(200, {"data": {"id": "chan-leila"}})
+
+    monkeypatch.setattr(httpx, "request", fake_request)
+    settings.fairlead_url = "http://fairlead.test"
+    settings.fairlead_server_key = "server-key"
+    settings.fairlead_webhook_secret = "whsec_test"
+    settings.do_spaces_access_key_id = "key"
+    settings.do_spaces_secret_access_key = "secret"
+    settings.do_spaces_bucket = "bkp-v1"
+    settings.do_spaces_endpoint = "https://blr1.digitaloceanspaces.com"
+    monkeypatch.setattr("app.services.spaces.put_object", lambda key, content, content_type: None)
+    try:
+        sent = client.post(
+            f"/api/conversations/{thread_id}/messages",
+            headers=_auth(token),
+            json={"text": "The receipt is missing"},
+        )
+        assert sent.status_code == 201, sent.text
+        posted = next(call for call in calls if call[0] == "POST" and call[1].endswith("/messages"))
+        assert posted[2]["user_id"] == str(user["id"])
+        assert posted[2]["text"] == "The receipt is missing"
+        assert posted[2]["client_message_id"] == f"native-{sent.json()['id']}"
+
+        filed = client.post(
+            f"/api/conversations/{thread_id}/messages/files",
+            headers=_auth(token),
+            files={"file": ("receipt.png", b"image", "image/png")},
+            data={"text": "Here it is"},
+        )
+        assert filed.status_code == 201, filed.text
+
+        def signed(payload: dict):
+            body = json.dumps(payload).encode()
+            stamp = str(int(time.time()))
+            digest = hmac.new(b"whsec_test", f"{stamp}.".encode() + body, hashlib.sha256).hexdigest()
+            return client.post(
+                "/fairlead/history",
+                content=body,
+                headers={"Fairlead-Signature": f"t={stamp},v1={digest}"},
+            )
+
+        history = signed({"channel_id": "chan-leila", "direction": "before", "limit": 50})
+        assert history.status_code == 200, history.text
+        rows = history.json()["data"]
+        assert [row["text"] for row in rows] == ["The receipt is missing", "Here it is"]
+        assert rows[1]["type"] == "image"
+        assert rows[1]["download_url"] == filed.json()["files"][0]["url"]
+
+        reply_body = {
+            "id": "evt_reply",
+            "event": "message.created",
+            "data": {
+                "channel": {"id": "chan-leila", "external_id": f"user-{user['id']}"},
+                "message": {
+                    "id": "msg-reply",
+                    "channel_id": "chan-leila",
+                    "type": "text",
+                    "text": "I can see the receipt",
+                    "sender": {"id": str(sub["id"]), "display_name": "Kofi Sub"},
+                    "created_at": "2026-12-17T08:00:00Z",
+                },
+            },
+        }
+        raw = json.dumps(reply_body).encode()
+        stamp = str(int(time.time()))
+        digest = hmac.new(b"whsec_test", f"{stamp}.".encode() + raw, hashlib.sha256).hexdigest()
+        saved = client.post("/fairlead/webhook", content=raw, headers={"Fairlead-Signature": f"t={stamp},v1={digest}"})
+        assert saved.status_code == 204, saved.text
+
+        phone = client.get(f"/api/conversations/{thread_id}/messages", headers=_auth(token))
+        assert phone.status_code == 200, phone.text
+        messages = phone.json()["messages"]
+        assert messages[-1]["text"] == "I can see the receipt"
+        assert messages[-1]["is_mine"] is False
+        assert messages[-1]["sender_name"] == "Platform Admin"
+    finally:
+        settings.fairlead_url = ""
+        settings.fairlead_server_key = ""
+        settings.fairlead_webhook_secret = ""
+        settings.do_spaces_access_key_id = ""
+        settings.do_spaces_secret_access_key = ""

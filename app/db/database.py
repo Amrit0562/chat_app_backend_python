@@ -106,6 +106,10 @@ def ensure_support_assignment_columns() -> None:
             columns = {column["name"] for column in inspector.get_columns("conversations")}
             if "fairlead_channel_id" not in columns:
                 connection.execute(text("ALTER TABLE conversations ADD COLUMN fairlead_channel_id VARCHAR(64)"))
+        if inspector.has_table("messages"):
+            columns = {column["name"] for column in inspector.get_columns("messages")}
+            if "fairlead_id" not in columns:
+                connection.execute(text("ALTER TABLE messages ADD COLUMN fairlead_id VARCHAR(64)"))
 
 
 def ensure_message_delete_column() -> None:
