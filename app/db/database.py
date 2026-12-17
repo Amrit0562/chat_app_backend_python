@@ -92,6 +92,22 @@ def rebuild_legacy_direct_chats() -> None:
     )
 
 
+def ensure_support_assignment_columns() -> None:
+    """Add the sub-admin assignment and the Fairlead channel id on databases created earlier."""
+    from sqlalchemy import inspect, text
+
+    inspector = inspect(engine)
+    with engine.begin() as connection:
+        if inspector.has_table("users"):
+            columns = {column["name"] for column in inspector.get_columns("users")}
+            if "assigned_sub_admin_id" not in columns:
+                connection.execute(text("ALTER TABLE users ADD COLUMN assigned_sub_admin_id INTEGER"))
+        if inspector.has_table("conversations"):
+            columns = {column["name"] for column in inspector.get_columns("conversations")}
+            if "fairlead_channel_id" not in columns:
+                connection.execute(text("ALTER TABLE conversations ADD COLUMN fairlead_channel_id VARCHAR(64)"))
+
+
 def ensure_message_delete_column() -> None:
     """Add soft-delete to messages that were created before files were stored."""
     from sqlalchemy import inspect, text

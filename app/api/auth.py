@@ -1,17 +1,19 @@
 import logging
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
 from app.core.deps import get_current_user
 from app.core.roles import UserRole
-from app.core.security import create_access_token
+from app.core.security import create_access_token, read_user_id
 from app.db.database import get_db
 from app.models import User
 from app.schemas import FairleadSession, LoginRequest, RegisterRequest, TokenResponse, UserPublic
 from app.services.accounts import add_user, authenticate
 from app.services.fairlead import FairleadError, issue_user_token
+
+CHAT_SESSION_COOKIE = "chat_session"
 
 logger = logging.getLogger("uvicorn.error")
 
@@ -68,8 +70,24 @@ def me(user: User = Depends(get_current_user)) -> User:
     return user
 
 
+@router.get(
+    "/fairlead-widget-token",
+    response_model=FairleadSession,
+    summary="Issue the token Fairlead's chat panel requests",
+)
+def fairlead_widget_token(request: Request, db: Session = Depends(get_db)) -> FairleadSession:
+    user = _user_for_widget(request, db)
+    if user.role != UserRole.SUB_ADMIN.value:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only a sub admin can open the chat panel.")
+    return _require_fairlead_session(user)
+
+
 @router.post("/fairlead-token", response_model=FairleadSession, summary="Issue a Fairlead user token")
 def fairlead_token(user: User = Depends(get_current_user)) -> FairleadSession:
+    return _require_fairlead_session(user)
+
+
+def _require_fairlead_session(user: User) -> FairleadSession:
     if not settings.fairlead_server_key or not settings.fairlead_url:
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Fairlead is not configured.")
     try:
@@ -79,3 +97,19 @@ def fairlead_token(user: User = Depends(get_current_user)) -> FairleadSession:
     if issued is None:
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Fairlead is not configured.")
     return FairleadSession(token=issued["token"], expires_at=issued["expires_at"])
+
+
+def _user_for_widget(request: Request, db: Session) -> User:
+    raw = request.cookies.get(CHAT_SESSION_COOKIE)
+    header = request.headers.get("authorization")
+    if header is not None and header.lower().startswith("bearer "):
+        raw = header.split(" ", 1)[1].strip()
+    user_id = read_user_id(raw) if raw else None
+    user = db.get(User, user_id) if user_id is not None else None
+    if user is None or not user.is_active:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Not authenticated",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    return user

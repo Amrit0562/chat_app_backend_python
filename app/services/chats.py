@@ -9,7 +9,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
 from app.core.config import settings
-from app.core.roles import DASHBOARD_ROLES, UserRole
+from app.core.roles import UserRole
 from app.models.chat import Conversation, ConversationMember, Message, MessageFile
 from app.models.user import User
 from app.schemas.chat import ConversationOut, MessageFileOut, MessageOut, MessagePage
@@ -54,8 +54,13 @@ def avatar_color(seed: int) -> str:
     return PALETTE[seed % len(PALETTE)]
 
 
-def _is_staff(user: User) -> bool:
-    return user.role in DASHBOARD_ROLES
+def _is_assigned_sub_admin(actor: User, owner: User | None) -> bool:
+    return (
+        actor.role == UserRole.SUB_ADMIN.value
+        and owner is not None
+        and owner.role == UserRole.USER.value
+        and owner.assigned_sub_admin_id == actor.id
+    )
 
 
 def _sender_name(message: Message, actor: User) -> str:
@@ -150,7 +155,7 @@ def _require_visible(db: Session, actor: User, conversation_id: int) -> Conversa
     conversation = _load_conversation(db, conversation_id)
     if actor.role == UserRole.USER.value and conversation.user_id == actor.id:
         return conversation
-    if _is_staff(actor) and conversation.user is not None and conversation.user.role == UserRole.USER.value:
+    if _is_assigned_sub_admin(actor, conversation.user):
         return conversation
     raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Chat not found")
 
@@ -274,7 +279,7 @@ def _matches(item: ConversationOut, term: str) -> bool:
 def list_conversations(db: Session, actor: User, query: str | None) -> list[ConversationOut]:
     if actor.role == UserRole.USER.value:
         conversations = [ensure_user_thread(db, actor)]
-    elif _is_staff(actor):
+    elif actor.role == UserRole.SUB_ADMIN.value:
         has_message = (
             select(Message.id).where(Message.conversation_id == Conversation.id, _visible_messages()).exists()
         )
@@ -282,7 +287,11 @@ def list_conversations(db: Session, actor: User, query: str | None) -> list[Conv
             db.scalars(
                 select(Conversation)
                 .join(User, User.id == Conversation.user_id)
-                .where(User.role == UserRole.USER.value, has_message)
+                .where(
+                    User.role == UserRole.USER.value,
+                    User.assigned_sub_admin_id == actor.id,
+                    has_message,
+                )
                 .options(selectinload(Conversation.user), selectinload(Conversation.members))
             ).unique().all()
         )
@@ -398,13 +407,13 @@ def send_file(
     content: bytes,
     text: str,
 ) -> MessageOut:
+    conversation = _require_visible(db, actor, conversation_id)
     if not spaces.configured():
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="File storage is not configured.")
     if not content:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Choose a file to send.")
     if len(content) > settings.fairlead_upload_max_bytes:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="That file is too large to store.")
-    conversation = _require_visible(db, actor, conversation_id)
     safe_name = _safe_filename(filename)
     media_type = content_type or mimetypes.guess_type(safe_name or "")[0] or "application/octet-stream"
     caption = text.strip()
@@ -464,7 +473,7 @@ def delete_message(db: Session, actor: User, conversation_id: int, message_id: i
     )
     if message is None or message.deleted_at is not None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Message not found")
-    if message.sender_id != actor.id and not _is_staff(actor):
+    if message.sender_id != actor.id and actor.role != UserRole.SUB_ADMIN.value:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Message not found")
     now = _utcnow()
     message.deleted_at = now

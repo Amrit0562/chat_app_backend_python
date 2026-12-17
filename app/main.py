@@ -15,6 +15,7 @@ from app.db.database import (
     SessionLocal,
     engine,
     ensure_message_delete_column,
+    ensure_support_assignment_columns,
     rebuild_legacy_direct_chats,
     rename_messaging_tables,
 )
@@ -30,6 +31,7 @@ async def lifespan(_app: FastAPI):
     Base.metadata.create_all(bind=engine)
     rebuild_legacy_direct_chats()
     ensure_message_delete_column()
+    ensure_support_assignment_columns()
     db = SessionLocal()
     try:
         seed_super_admin(db)
@@ -42,7 +44,7 @@ async def lifespan(_app: FastAPI):
 app = FastAPI(
     title="Chat App Backend",
     description=(
-        "Users message the platform. Every admin role can read those threads and reply. "
+        "Users message the platform. Only the sub admin assigned to a user can read that thread and reply, including files. "
         "A user sees replies as Platform Admin."
     ),
     version="1.0.0",
@@ -51,7 +53,7 @@ app = FastAPI(
         {"name": "auth", "description": "Registration and login for the chat app."},
         {
             "name": "chats",
-            "description": "One support thread per user. Staff share that inbox and reply as the platform.",
+            "description": "One support thread per user. Only the assigned sub admin can read it and reply, including files.",
         },
         {
             "name": "admin",

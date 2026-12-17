@@ -27,6 +27,7 @@ class UserPublic(BaseModel):
 
 class AdminUserOut(UserPublic):
     can_change_role: bool
+    assigned_sub_admin_id: int | None = None
 
 
 class FairleadSession(BaseModel):
@@ -68,6 +69,21 @@ class AdminCreateUser(BaseModel):
 
 class RoleUpdateRequest(BaseModel):
     role: UserRole
+
+
+class AssignmentUpdateRequest(BaseModel):
+    sub_admin_id: int | None = None
+
+
+class ChatWidgetOut(BaseModel):
+    channel_id: str
+    script_url: str
+    api_url: str
+    token_url: str
+    key: str
+    host: str
+    port: int
+    scheme: str
 
 
 class RoleOption(BaseModel):

@@ -145,10 +145,42 @@
       pointer-events: none;
     }
     .toast.show { opacity: 1; transform: none; }
+    .chat-layout {
+      display: grid;
+      grid-template-columns: 280px minmax(0, 1fr);
+      gap: 16px;
+      align-items: start;
+    }
+    .chat-list, .chat-slot {
+      background: var(--card);
+      border-radius: 16px;
+      box-shadow: 0 10px 30px rgba(20, 30, 50, 0.06);
+    }
+    .chat-list { padding: 12px; }
+    .chat-list input { margin-bottom: 8px; }
+    .chat-user {
+      display: block;
+      width: 100%;
+      text-align: left;
+      border: 0;
+      border-radius: 8px;
+      background: transparent;
+      padding: 10px 12px;
+    }
+    .chat-user strong { display: block; }
+    .chat-user.active { background: #e8f1ff; }
+    .chat-slot { min-height: 520px; padding: 16px; }
+    .chat-slot .fairlead-widget {
+      width: 100%;
+      max-width: none;
+      height: min(70vh, 640px);
+      margin: 0;
+    }
     @media (max-width: 700px) {
       .create-grid { grid-template-columns: 1fr; }
       .topbar { align-items: flex-start; flex-direction: column; }
       .toolbar { flex-direction: column; }
+      .chat-layout { grid-template-columns: 1fr; }
     }
   </style>
 </head>
@@ -156,7 +188,7 @@
   <div id="login-view" class="login-wrap">
     <form id="login-form" class="card">
       <h1>Chat Admin</h1>
-      <p class="lede">Sign in to manage users. Chat members use the mobile app.</p>
+      <p class="lede">Sign in to manage users, or to message the users assigned to you.</p>
       <label>Username or email
         <input name="username" autocomplete="username" required>
       </label>
@@ -177,6 +209,19 @@
       </div>
     </header>
     <main class="page">
+      <div id="chat-view" hidden>
+        <p class="lede">Message the users assigned to you. Files, photos, and recordings stay in this chat.</p>
+        <div class="chat-layout">
+          <aside class="chat-list">
+            <input id="chat-search" type="search" placeholder="Search your users">
+            <div id="chat-users"></div>
+          </aside>
+          <section id="chat-slot" class="chat-slot">
+            <p class="lede">Select a user to open their chat.</p>
+          </section>
+        </div>
+      </div>
+      <div id="admin-main">
       <p id="access-note" class="note" hidden>
         You can view users. Only a Super Admin or Master Admin can change roles or create users.
       </p>
@@ -216,6 +261,7 @@
               <th>User</th>
               <th>Email</th>
               <th>Role</th>
+              <th>Sub admin</th>
               <th>Access</th>
               <th>Joined</th>
               <th>Change role</th>
@@ -223,6 +269,7 @@
           </thead>
           <tbody id="user-rows"></tbody>
         </table>
+      </div>
       </div>
     </main>
   </div>
@@ -246,6 +293,21 @@
     let meta = null;
     let users = [];
     let toastTimer = null;
+    let selectedChatUserId = null;
+
+    function storeSession(value) {
+      token = value;
+      localStorage.setItem("admin_token", value);
+      document.cookie = "chat_session=" + encodeURIComponent(value) + "; Path=/; SameSite=Lax";
+    }
+
+    function clearSession() {
+      token = "";
+      currentUser = null;
+      selectedChatUserId = null;
+      localStorage.removeItem("admin_token");
+      document.cookie = "chat_session=; Path=/; Max-Age=0; SameSite=Lax";
+    }
 
     function el(tag, className, text) {
       const node = document.createElement(tag);
@@ -296,6 +358,7 @@
 
     function accessLabel(user) {
       if (user.full_backend_access) return "Full backend";
+      if (user.role === "sub_admin") return "User chat";
       if (user.can_open_admin) return "View only";
       return "Chat app";
     }
@@ -314,12 +377,67 @@
     }
 
     function signOut() {
-      token = "";
-      currentUser = null;
-      localStorage.removeItem("admin_token");
+      clearSession();
       loginForm.reset();
       search.value = "";
+      const chatSearch = document.getElementById("chat-search");
+      if (chatSearch) chatSearch.value = "";
       showLogin("");
+    }
+
+    function subAdminName(userId) {
+      if (userId == null) return "Unassigned";
+      const match = users.find((user) => user.id === userId);
+      return match ? match.display_name : "Sub admin #" + userId;
+    }
+
+    function assignmentControl(user) {
+      if (user.role !== "user") return el("span", "sub", "—");
+      if (!currentUser || !currentUser.full_backend_access) {
+        return el("span", null, subAdminName(user.assigned_sub_admin_id));
+      }
+      const select = document.createElement("select");
+      select.className = "role";
+      const blank = document.createElement("option");
+      blank.value = "";
+      blank.textContent = "Unassigned";
+      select.append(blank);
+      for (const candidate of users) {
+        if (candidate.role !== "sub_admin" || !candidate.is_active) continue;
+        const option = document.createElement("option");
+        option.value = String(candidate.id);
+        option.textContent = candidate.display_name;
+        select.append(option);
+      }
+      if (user.assigned_sub_admin_id != null && ![...select.options].some((option) => option.value === String(user.assigned_sub_admin_id))) {
+        const option = document.createElement("option");
+        option.value = String(user.assigned_sub_admin_id);
+        option.textContent = subAdminName(user.assigned_sub_admin_id);
+        select.append(option);
+      }
+      select.value = user.assigned_sub_admin_id == null ? "" : String(user.assigned_sub_admin_id);
+      const save = el("button", "save", "Save");
+      save.type = "button";
+      save.disabled = true;
+      select.addEventListener("change", () => {
+        const current = user.assigned_sub_admin_id == null ? "" : String(user.assigned_sub_admin_id);
+        save.disabled = select.value === current;
+      });
+      save.addEventListener("click", async () => {
+        save.disabled = true;
+        const subAdminId = select.value === "" ? null : Number(select.value);
+        const result = await api("PATCH", "/api/admin/users/" + user.id + "/assignment", { sub_admin_id: subAdminId });
+        if (!result.ok) {
+          toast(errorMessage(result.data));
+          select.value = user.assigned_sub_admin_id == null ? "" : String(user.assigned_sub_admin_id);
+          return;
+        }
+        toast(subAdminId == null ? "Assignment cleared" : "User assigned");
+        await loadUsers();
+      });
+      const wrap = el("div", "action");
+      wrap.append(select, save);
+      return wrap;
     }
 
     function fillRoleSelect(select) {
@@ -363,7 +481,7 @@
       if (!visible.length) {
         const row = document.createElement("tr");
         const cell = el("td", "sub", "No users found");
-        cell.colSpan = 6;
+        cell.colSpan = 7;
         row.append(cell);
         userRows.append(row);
         return;
@@ -375,6 +493,8 @@
         const email = el("td", null, user.email);
         const role = el("td");
         role.append(el("span", "pill", roleLabel(user.role)));
+        const assignment = el("td");
+        assignment.append(assignmentControl(user));
         const access = el("td", null, accessLabel(user));
         const joined = el("td", "sub", formatDate(user.created_at));
         const actionCell = el("td");
@@ -423,7 +543,7 @@
           action.append(select, save);
         }
         actionCell.append(action);
-        row.append(name, email, role, access, joined, actionCell);
+        row.append(name, email, role, assignment, access, joined, actionCell);
         userRows.append(row);
       }
     }
@@ -440,8 +560,68 @@
         return;
       }
       users = result.data;
+      if (currentUser && currentUser.role === "sub_admin") {
+        renderChatUsers();
+        return;
+      }
       renderStats();
       renderTable();
+    }
+
+    function renderChatUsers() {
+      const query = document.getElementById("chat-search").value.trim().toLowerCase();
+      const list = document.getElementById("chat-users");
+      const visible = users.filter((user) => {
+        if (!query) return true;
+        return [user.display_name, user.username, user.email].join(" ").toLowerCase().includes(query);
+      });
+      list.replaceChildren();
+      if (!visible.length) {
+        list.append(el("p", "sub", "No users are assigned to you yet."));
+        return;
+      }
+      for (const user of visible) {
+        const button = el("button", "chat-user" + (user.id === selectedChatUserId ? " active" : ""), "");
+        button.type = "button";
+        button.append(el("strong", null, user.display_name), el("span", "sub", "@" + user.username));
+        button.addEventListener("click", () => openChat(user));
+        list.append(button);
+      }
+    }
+
+    async function openChat(user) {
+      selectedChatUserId = user.id;
+      renderChatUsers();
+      const slot = document.getElementById("chat-slot");
+      slot.replaceChildren(el("p", "lede", "Opening chat with " + user.display_name + "…"));
+      const result = await api("GET", "/api/admin/chat-widget?user_id=" + user.id);
+      if (result.status === 401) {
+        signOut();
+        showLogin("Your session expired. Sign in again.");
+        return;
+      }
+      if (!result.ok) {
+        slot.replaceChildren(el("p", "error", errorMessage(result.data)));
+        return;
+      }
+      const config = result.data;
+      slot.replaceChildren();
+      const script = document.createElement("script");
+      script.src = config.script_url;
+      script.dataset.channel = config.channel_id;
+      script.dataset.api = config.api_url;
+      script.dataset.tokenUrl = config.token_url;
+      script.dataset.key = config.key;
+      script.dataset.host = config.host;
+      script.dataset.port = String(config.port);
+      script.dataset.scheme = config.scheme;
+      script.dataset.theme = "light";
+      script.addEventListener("load", () => {
+        if (window.FairleadWidget && script.dataset.fairleadMounted !== "true") {
+          window.FairleadWidget.mountWidget(script);
+        }
+      });
+      slot.append(script);
     }
 
     async function showDashboard(user) {
@@ -455,6 +635,16 @@
       loginView.hidden = true;
       appView.hidden = false;
       document.getElementById("who").textContent = user.display_name + " · " + roleLabel(user.role);
+      const chatView = document.getElementById("chat-view");
+      const adminMain = document.getElementById("admin-main");
+      const isSubAdmin = user.role === "sub_admin";
+      chatView.hidden = !isSubAdmin;
+      adminMain.hidden = isSubAdmin;
+      if (isSubAdmin) {
+        await loadUsers();
+        renderChatUsers();
+        return;
+      }
       accessNote.hidden = !!user.full_backend_access;
       addToggle.hidden = !user.full_backend_access;
       createForm.hidden = true;
@@ -480,8 +670,7 @@
           showLogin("This account cannot open the admin dashboard.");
           return;
         }
-        token = result.data.access_token;
-        localStorage.setItem("admin_token", token);
+        storeSession(result.data.access_token);
         loginForm.password.value = "";
         await showDashboard(result.data.user);
       } catch (_error) {
@@ -522,17 +711,18 @@
     document.getElementById("refresh").addEventListener("click", loadUsers);
     document.getElementById("logout").addEventListener("click", signOut);
     search.addEventListener("input", renderTable);
+    document.getElementById("chat-search").addEventListener("input", renderChatUsers);
 
     async function boot() {
       if (!token) {
         showLogin("");
         return;
       }
+      storeSession(token);
       try {
         const me = await api("GET", "/api/auth/me");
         if (!me.ok || !me.data.can_open_admin) {
-          token = "";
-          localStorage.removeItem("admin_token");
+          clearSession();
           showLogin(me.ok ? "This account cannot open the admin dashboard." : "");
           return;
         }

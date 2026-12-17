@@ -15,6 +15,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.config import ROOT, settings
+from app.models.chat import Conversation
 from app.models.fairlead import FairleadChannel, FairleadEvent, FairleadMember, FairleadMessage, FairleadUpload
 from app.models.user import User
 from app.services import spaces
@@ -397,3 +398,148 @@ def register_company_urls() -> None:
         logger.warning("Fairlead settings were not updated: %s", response.status_code)
         return
     logger.info("Registered Fairlead webhook, history, and media URLs.")
+
+
+def fairlead_configured() -> bool:
+    return bool(settings.fairlead_server_key and settings.fairlead_url)
+
+
+def widget_settings() -> dict[str, str | int] | None:
+    if (
+        not settings.fairlead_url
+        or not settings.fairlead_client_key
+        or not settings.fairlead_ws_host
+        or not settings.fairlead_ws_port
+    ):
+        return None
+    origin = settings.fairlead_url.rstrip("/")
+    return {
+        "script_url": f"{origin}/widget.js",
+        "api_url": f"{origin}/api/v1",
+        "token_url": "/api/auth/fairlead-widget-token",
+        "key": settings.fairlead_client_key,
+        "host": settings.fairlead_ws_host,
+        "port": settings.fairlead_ws_port,
+        "scheme": settings.fairlead_ws_scheme or "https",
+    }
+
+
+def sync_support_channel(
+    db: Session,
+    conversation: Conversation,
+    user: User,
+    sub_admin: User | None,
+    previous_sub_admin_id: int | None,
+) -> str | None:
+    """Keep the Fairlead channel limited to this user and their sub admin.
+
+    When Fairlead is not configured the local assignment still stands and this returns None.
+    """
+    if not fairlead_configured():
+        return None
+    external_id = f"user-{user.id}"
+    members = [{"user_id": str(user.id), "display_name": user.display_name, "role": "member"}]
+    if sub_admin is not None:
+        members.append(
+            {"user_id": str(sub_admin.id), "display_name": sub_admin.display_name, "role": "member"}
+        )
+    created = _server_json(
+        "POST",
+        "/api/v1/server/channels",
+        {
+            "name": user.display_name[:150],
+            "external_id": external_id,
+            "is_public": False,
+            "members": members,
+        },
+    )
+    channel_id = _channel_id(created)
+    _server_json("PATCH", f"/api/v1/server/channels/{quote(channel_id)}", {"name": user.display_name[:150]})
+    for member in members:
+        _server_json(
+            "PUT",
+            f"/api/v1/server/channels/{quote(channel_id)}/members/{quote(member['user_id'])}",
+            {"display_name": member["display_name"], "role": member["role"]},
+        )
+    if previous_sub_admin_id is not None and (sub_admin is None or previous_sub_admin_id != sub_admin.id):
+        _server_json(
+            "DELETE",
+            f"/api/v1/server/channels/{quote(channel_id)}/members/{quote(str(previous_sub_admin_id))}",
+        )
+        _drop_local_member(db, channel_id, str(previous_sub_admin_id))
+    _remember_support_channel(db, channel_id, external_id, user.display_name, members)
+    conversation.fairlead_channel_id = channel_id
+    return channel_id
+
+
+def _server_json(method: str, path: str, payload: dict | None = None) -> dict | None:
+    url = settings.fairlead_url.rstrip("/") + path
+    options: dict = {
+        "headers": {
+            "Authorization": f"Bearer {settings.fairlead_server_key}",
+            "Accept": "application/json",
+        },
+        "timeout": 5,
+    }
+    if payload is not None:
+        options["json"] = payload
+    try:
+        response = httpx.request(method, url, **options)
+    except httpx.HTTPError as error:
+        raise FairleadError("Fairlead did not accept the channel update.") from error
+    if method == "DELETE" and response.status_code == 404:
+        return None
+    if response.status_code >= 400:
+        logger.warning("Fairlead channel update failed: %s %s %s", method, path, response.status_code)
+        raise FairleadError("Fairlead did not accept the channel update.")
+    if response.status_code == 204 or not response.content:
+        return None
+    try:
+        body = response.json()
+    except ValueError as error:
+        raise FairleadError("Fairlead did not accept the channel update.") from error
+    if not isinstance(body, dict):
+        raise FairleadError("Fairlead did not accept the channel update.")
+    return body
+
+
+def _channel_id(body: dict | None) -> str:
+    data = body.get("data") if isinstance(body, dict) else None
+    if isinstance(data, dict) and data.get("id") not in (None, ""):
+        return str(data["id"])
+    raise FairleadError("Fairlead did not accept the channel update.")
+
+
+def _remember_support_channel(
+    db: Session,
+    channel_id: str,
+    external_id: str,
+    name: str,
+    members: list[dict[str, str]],
+) -> None:
+    row = db.get(FairleadChannel, channel_id)
+    if row is None:
+        row = FairleadChannel(id=channel_id)
+        db.add(row)
+    row.external_id = external_id
+    row.name = name
+    for member in members:
+        _keep_local_member(db, channel_id, member["user_id"], member["role"])
+
+
+def _keep_local_member(db: Session, channel_id: str, user_id: str, role: str) -> None:
+    member = db.scalar(
+        select(FairleadMember).where(FairleadMember.channel_id == channel_id, FairleadMember.user_id == user_id)
+    )
+    if member is None:
+        db.add(FairleadMember(channel_id=channel_id, user_id=user_id, role=role))
+        return
+    member.role = role
+
+
+def _drop_local_member(db: Session, channel_id: str, user_id: str) -> None:
+    member = db.scalar(
+        select(FairleadMember).where(FairleadMember.channel_id == channel_id, FairleadMember.user_id == user_id)
+    )
+    if member is not None:
+        db.delete(member)

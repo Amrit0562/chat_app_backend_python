@@ -29,6 +29,10 @@ class Settings(BaseSettings):
     fairlead_url: str = ""
     fairlead_server_key: str = ""
     fairlead_webhook_secret: str = ""
+    fairlead_client_key: str = ""
+    fairlead_ws_host: str = ""
+    fairlead_ws_port: int = 0
+    fairlead_ws_scheme: str = "https"
     fairlead_upload_ttl_minutes: int = 15
     fairlead_upload_max_bytes: int = 100 * 1024 * 1024
     do_spaces_access_key_id: str = ""
