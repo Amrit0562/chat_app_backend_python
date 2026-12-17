@@ -428,21 +428,23 @@ def sync_support_channel(
     db: Session,
     conversation: Conversation,
     user: User,
-    sub_admin: User | None,
-    previous_sub_admin_id: int | None,
+    sub_admins: list[User],
 ) -> str | None:
-    """Keep the Fairlead channel limited to this user and their sub admin.
+    """Keep the Fairlead channel limited to this user and the sub admins.
 
-    When Fairlead is not configured the local assignment still stands and this returns None.
+    When Fairlead is not configured this returns None.
     """
     if not fairlead_configured():
         return None
     external_id = f"user-{user.id}"
     members = [{"user_id": str(user.id), "display_name": user.display_name, "role": "member"}]
-    if sub_admin is not None:
-        members.append(
-            {"user_id": str(sub_admin.id), "display_name": sub_admin.display_name, "role": "member"}
-        )
+    seen = {str(user.id)}
+    for sub_admin in sub_admins:
+        user_id = str(sub_admin.id)
+        if user_id in seen:
+            continue
+        seen.add(user_id)
+        members.append({"user_id": user_id, "display_name": sub_admin.display_name, "role": "member"})
     created = _server_json(
         "POST",
         "/api/v1/server/channels",
@@ -461,12 +463,11 @@ def sync_support_channel(
             f"/api/v1/server/channels/{quote(channel_id)}/members/{quote(member['user_id'])}",
             {"display_name": member["display_name"], "role": member["role"]},
         )
-    if previous_sub_admin_id is not None and (sub_admin is None or previous_sub_admin_id != sub_admin.id):
-        _server_json(
-            "DELETE",
-            f"/api/v1/server/channels/{quote(channel_id)}/members/{quote(str(previous_sub_admin_id))}",
-        )
-        _drop_local_member(db, channel_id, str(previous_sub_admin_id))
+    for stale in db.scalars(select(FairleadMember).where(FairleadMember.channel_id == channel_id)).all():
+        if stale.user_id in seen:
+            continue
+        _server_json("DELETE", f"/api/v1/server/channels/{quote(channel_id)}/members/{quote(stale.user_id)}")
+        db.delete(stale)
     _remember_support_channel(db, channel_id, external_id, user.display_name, members)
     conversation.fairlead_channel_id = channel_id
     return channel_id
@@ -536,10 +537,3 @@ def _keep_local_member(db: Session, channel_id: str, user_id: str, role: str) ->
         return
     member.role = role
 
-
-def _drop_local_member(db: Session, channel_id: str, user_id: str) -> None:
-    member = db.scalar(
-        select(FairleadMember).where(FairleadMember.channel_id == channel_id, FairleadMember.user_id == user_id)
-    )
-    if member is not None:
-        db.delete(member)

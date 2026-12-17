@@ -44,7 +44,7 @@ async def lifespan(_app: FastAPI):
 app = FastAPI(
     title="Chat App Backend",
     description=(
-        "Users message the platform. Only the sub admin assigned to a user can read that thread and reply, including files. "
+        "Users message the platform. A sub admin reads those threads and replies, including files. "
         "A user sees replies as Platform Admin."
     ),
     version="1.0.0",
@@ -53,7 +53,7 @@ app = FastAPI(
         {"name": "auth", "description": "Registration and login for the chat app."},
         {
             "name": "chats",
-            "description": "One support thread per user. Only the assigned sub admin can read it and reply, including files.",
+            "description": "One support thread per user. A sub admin can read it and reply, including files.",
         },
         {
             "name": "admin",
@@ -93,3 +93,8 @@ def health_check():
 @app.get("/admin", include_in_schema=False)
 def admin_shortcut():
     return RedirectResponse(url="/", status_code=307)
+
+
+@app.get("/chat", include_in_schema=False)
+def chat_page():
+    return FileResponse(LOGIN_PAGE, headers={"Cache-Control": "no-cache"})

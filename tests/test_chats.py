@@ -43,24 +43,14 @@ def _create_staff(client, super_token: str, username: str, display_name: str, ro
     return _login(client, username)
 
 
-def _assign(client, actor_token: str, user_id: int, sub_admin_id: int):
-    response = client.patch(
-        f"/api/admin/users/{user_id}/assignment",
-        headers=_auth(actor_token),
-        json={"sub_admin_id": sub_admin_id},
-    )
-    assert response.status_code == 200, response.text
-    assert response.json()["assigned_sub_admin_id"] == sub_admin_id
-
-
-def test_only_the_assigned_sub_admin_can_message_a_user(client):
+def test_every_sub_admin_can_message_users(client):
     sam_token, _sam = _register(client, "sam", "Sam Okonkwo")
     riley_token, _riley = _register(client, "riley", "Riley Park")
     super_token, _super = _login(client, "superadmin", "ChangeMe123!")
     master_token, _master = _create_staff(client, super_token, "master", "Master Admin", "master_admin")
     admin_token, _admin = _create_staff(client, super_token, "ada", "Ada Admin", "admin")
-    sub_token, sub = _create_staff(client, super_token, "mina", "Mina Sub", "sub_admin")
-    other_token, other_sub = _create_staff(client, super_token, "noah", "Noah Sub", "sub_admin")
+    sub_token, _sub = _create_staff(client, super_token, "mina", "Mina Sub", "sub_admin")
+    other_token, _other_sub = _create_staff(client, super_token, "noah", "Noah Sub", "sub_admin")
     blocked_staff = {
         "super_admin": super_token,
         "master_admin": master_token,
@@ -127,19 +117,6 @@ def test_only_the_assigned_sub_admin_can_message_a_user(client):
         )
         assert denied_reply.status_code == 404, role
 
-    unassigned = client.get("/api/conversations", headers=_auth(sub_token))
-    assert unassigned.status_code == 200
-    assert unassigned.json() == []
-
-    _assign(client, super_token, _sam["id"], sub["id"])
-    _assign(client, master_token, _riley["id"], other_sub["id"])
-    refused = client.patch(
-        f"/api/admin/users/{_sam['id']}/assignment",
-        headers=_auth(admin_token),
-        json={"sub_admin_id": sub["id"]},
-    )
-    assert refused.status_code == 403
-
     mina_inbox = client.get("/api/conversations", headers=_auth(sub_token))
     assert [item["id"] for item in mina_inbox.json()] == [thread["id"]]
     item = mina_inbox.json()[0]
@@ -152,9 +129,9 @@ def test_only_the_assigned_sub_admin_can_message_a_user(client):
     assert item["latest"]["sender_name"] == "Sam Okonkwo"
 
     noah_inbox = client.get("/api/conversations", headers=_auth(other_token))
-    assert noah_inbox.json() == []
-    noah_hidden = client.get(f"/api/conversations/{thread['id']}", headers=_auth(other_token))
-    assert noah_hidden.status_code == 404
+    assert [item["id"] for item in noah_inbox.json()] == [thread["id"]]
+    noah_open = client.get(f"/api/conversations/{thread['id']}", headers=_auth(other_token))
+    assert noah_open.status_code == 200
 
     reply = client.post(
         f"/api/conversations/{thread['id']}/messages",
@@ -210,7 +187,12 @@ def test_only_the_assigned_sub_admin_can_message_a_user(client):
     listed = client.get("/api/conversations", headers=_auth(other_token), params={"q": "palette"})
     assert [item["title"] for item in listed.json()] == ["Riley Park"]
     mina_search = client.get("/api/conversations", headers=_auth(sub_token), params={"q": "palette"})
-    assert mina_search.json() == []
+    assert [item["title"] for item in mina_search.json()] == ["Riley Park"]
+
+    chat_page = client.get("/chat")
+    assert chat_page.status_code == 200
+    assert "location.assign(\"/chat\")" in chat_page.text
+    assert "FairleadWidget" in chat_page.text
 
     people = client.get("/api/users", headers=_auth(sam_token))
     assert people.status_code == 404
@@ -218,15 +200,15 @@ def test_only_the_assigned_sub_admin_can_message_a_user(client):
     assert direct.status_code == 405
 
 
-def test_assignment_opens_a_fairlead_channel_for_that_pair(client, monkeypatch):
+def test_opening_chat_puts_every_sub_admin_on_the_fairlead_channel(client, monkeypatch):
     import httpx
 
     from app.core.config import settings
 
     _token, user = _register(client, "isha", "Isha Adeyemi")
     super_token, _super = _login(client, "superadmin", "ChangeMe123!")
-    mina_token, mina = _create_staff(client, super_token, "mina2", "Mina Two", "sub_admin")
-    noah_token, noah = _create_staff(client, super_token, "noah2", "Noah Two", "sub_admin")
+    mina_token, _mina = _create_staff(client, super_token, "mina2", "Mina Two", "sub_admin")
+    noah_token, _noah = _create_staff(client, super_token, "noah2", "Noah Two", "sub_admin")
     admin_token, _admin = _create_staff(client, super_token, "ada2", "Ada Two", "admin")
 
     calls: list[tuple[str, str, dict | None]] = []
@@ -257,21 +239,10 @@ def test_assignment_opens_a_fairlead_channel_for_that_pair(client, monkeypatch):
     settings.fairlead_ws_port = 6001
     settings.fairlead_ws_scheme = "https"
     try:
-        _assign(client, super_token, user["id"], mina["id"])
-        created = next(call for call in calls if call[0] == "POST")
-        assert created[2]["external_id"] == f"user-{user['id']}"
-        assert created[2]["is_public"] is False
-        assert [member["user_id"] for member in created[2]["members"]] == [str(user["id"]), str(mina["id"])]
-
-        mina_people = client.get("/api/admin/users", headers=_auth(mina_token))
-        assert [person["id"] for person in mina_people.json()] == [user["id"]]
-        noah_people = client.get("/api/admin/users", headers=_auth(noah_token))
-        assert noah_people.json() == []
-
+        staff = client.get("/api/admin/users", headers=_auth(super_token))
+        sub_ids = {str(person["id"]) for person in staff.json() if person["role"] == "sub_admin"}
         blocked = client.get(f"/api/admin/chat-widget?user_id={user['id']}", headers=_auth(admin_token))
         assert blocked.status_code == 403
-        hidden = client.get(f"/api/admin/chat-widget?user_id={user['id']}", headers=_auth(noah_token))
-        assert hidden.status_code == 404
         widget = client.get(f"/api/admin/chat-widget?user_id={user['id']}", headers=_auth(mina_token))
         assert widget.status_code == 200, widget.text
         body = widget.json()
@@ -280,22 +251,16 @@ def test_assignment_opens_a_fairlead_channel_for_that_pair(client, monkeypatch):
         assert body["api_url"] == "http://fairlead.test/api/v1"
         assert body["token_url"].endswith("/api/auth/fairlead-widget-token")
         assert body["key"] == "client-key"
-        assert body["host"] == "fairlead.test"
-        assert body["port"] == 6001
-        assert body["scheme"] == "https"
+        created = next(call for call in calls if call[0] == "POST")
+        assert created[2]["external_id"] == f"user-{user['id']}"
+        assert created[2]["is_public"] is False
+        assert {member["user_id"] for member in created[2]["members"]} == sub_ids | {str(user["id"])}
 
-        calls.clear()
-        _assign(client, super_token, user["id"], noah["id"])
-        assert any(call[0] == "DELETE" and call[1].endswith(f"/members/{mina['id']}") for call in calls)
-        moved = next(call for call in calls if call[0] == "POST")
-        assert [member["user_id"] for member in moved[2]["members"]] == [str(user["id"]), str(noah["id"])]
-
-        staff = client.patch(
-            f"/api/admin/users/{mina['id']}/assignment",
-            headers=_auth(super_token),
-            json={"sub_admin_id": noah["id"]},
-        )
-        assert staff.status_code == 422
+        again = client.get(f"/api/admin/chat-widget?user_id={user['id']}", headers=_auth(noah_token))
+        assert again.status_code == 200, again.text
+        mina_people = client.get("/api/admin/users", headers=_auth(mina_token))
+        assert user["id"] in [person["id"] for person in mina_people.json()]
+        assert all(person["role"] == "user" for person in mina_people.json())
 
         monkeypatch.setattr(
             "app.api.auth.issue_user_token",

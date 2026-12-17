@@ -21,7 +21,6 @@ from app.schemas import (
     AdminCreateUser,
     AdminMeta,
     AdminUserOut,
-    AssignmentUpdateRequest,
     ChatWidgetOut,
     RoleOption,
     RoleUpdateRequest,
@@ -40,7 +39,6 @@ def to_admin_user(actor: User, target: User) -> AdminUserOut:
     return AdminUserOut(
         **public.model_dump(),
         can_change_role=can_edit_target(actor.role, target.role, actor.id == target.id),
-        assigned_sub_admin_id=target.assigned_sub_admin_id,
     )
 
 
@@ -63,10 +61,7 @@ def list_users(
 ) -> list[AdminUserOut]:
     query = select(User).order_by(User.created_at.desc(), User.id.desc())
     if actor.role == UserRole.SUB_ADMIN.value:
-        query = query.where(
-            User.role == UserRole.USER.value,
-            User.assigned_sub_admin_id == actor.id,
-        )
+        query = query.where(User.role == UserRole.USER.value)
     users = db.scalars(query).all()
     return [to_admin_user(actor, user) for user in users]
 
@@ -126,10 +121,6 @@ def update_role(
 
     previous = target.role
     target.role = body.role.value
-    if previous == UserRole.SUB_ADMIN.value and target.role != UserRole.SUB_ADMIN.value:
-        _release_sub_admin(db, target)
-    elif previous == UserRole.USER.value and target.role != UserRole.USER.value:
-        _clear_user_assignment(db, target)
     db.commit()
     db.refresh(target)
     logger.info(
@@ -142,49 +133,7 @@ def update_role(
     return to_admin_user(actor, target)
 
 
-@router.patch(
-    "/users/{user_id}/assignment",
-    response_model=AdminUserOut,
-    summary="Assign a chat user to one sub admin",
-)
-def update_assignment(
-    user_id: int,
-    body: AssignmentUpdateRequest,
-    actor: User = Depends(require_full_access),
-    db: Session = Depends(get_db),
-) -> AdminUserOut:
-    target = db.get(User, user_id)
-    if target is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
-    if target.role != UserRole.USER.value:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Only a chat user can be assigned to a sub admin")
-
-    sub_admin: User | None = None
-    if body.sub_admin_id is not None:
-        sub_admin = db.get(User, body.sub_admin_id)
-        if sub_admin is None or not sub_admin.is_active or sub_admin.role != UserRole.SUB_ADMIN.value:
-            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Choose an active sub admin")
-
-    conversation = ensure_user_thread(db, target)
-    previous_id = target.assigned_sub_admin_id
-    try:
-        sync_support_channel(db, conversation, target, sub_admin, previous_id)
-    except FairleadError as error:
-        db.rollback()
-        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(error)) from error
-    target.assigned_sub_admin_id = None if sub_admin is None else sub_admin.id
-    db.commit()
-    db.refresh(target)
-    logger.info(
-        "%s assigned user %s to sub admin %s",
-        actor.username,
-        target.username,
-        sub_admin.username if sub_admin is not None else "nobody",
-    )
-    return to_admin_user(actor, target)
-
-
-@router.get("/chat-widget", response_model=ChatWidgetOut, summary="Fairlead chat panel for one assigned user")
+@router.get("/chat-widget", response_model=ChatWidgetOut, summary="Fairlead chat panel for one user")
 def chat_widget(
     user_id: int = Query(ge=1),
     actor: User = Depends(require_admin),
@@ -193,41 +142,25 @@ def chat_widget(
     if actor.role != UserRole.SUB_ADMIN.value:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only a sub admin can open a user chat")
     target = db.get(User, user_id)
-    if target is None or target.role != UserRole.USER.value or target.assigned_sub_admin_id != actor.id:
+    if target is None or target.role != UserRole.USER.value:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
-    settings = widget_settings()
-    if settings is None:
+    embed = widget_settings()
+    if embed is None:
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Fairlead chat UI is not configured.")
     conversation = ensure_user_thread(db, target)
+    sub_admins = list(
+        db.scalars(
+            select(User)
+            .where(User.role == UserRole.SUB_ADMIN.value, User.is_active.is_(True))
+            .order_by(User.id)
+        ).all()
+    )
     try:
-        channel_id = sync_support_channel(db, conversation, target, actor, None)
+        channel_id = sync_support_channel(db, conversation, target, sub_admins)
     except FairleadError as error:
         db.rollback()
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(error)) from error
     if channel_id is None:
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Fairlead is not configured.")
     db.commit()
-    return ChatWidgetOut(channel_id=channel_id, **settings)
-
-
-def _release_sub_admin(db: Session, sub_admin: User) -> None:
-    people = list(db.scalars(select(User).where(User.assigned_sub_admin_id == sub_admin.id)).all())
-    for person in people:
-        conversation = ensure_user_thread(db, person)
-        try:
-            sync_support_channel(db, conversation, person, None, sub_admin.id)
-        except FairleadError:
-            logger.warning("Could not remove %s from the Fairlead channel for user %s", sub_admin.username, person.username)
-        person.assigned_sub_admin_id = None
-
-
-def _clear_user_assignment(db: Session, user: User) -> None:
-    previous_id = user.assigned_sub_admin_id
-    if previous_id is None:
-        return
-    conversation = ensure_user_thread(db, user)
-    try:
-        sync_support_channel(db, conversation, user, None, previous_id)
-    except FairleadError:
-        logger.warning("Could not remove the sub admin from the Fairlead channel for user %s", user.username)
-    user.assigned_sub_admin_id = None
+    return ChatWidgetOut(channel_id=channel_id, **embed)

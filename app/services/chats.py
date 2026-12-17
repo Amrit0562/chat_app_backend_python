@@ -54,13 +54,8 @@ def avatar_color(seed: int) -> str:
     return PALETTE[seed % len(PALETTE)]
 
 
-def _is_assigned_sub_admin(actor: User, owner: User | None) -> bool:
-    return (
-        actor.role == UserRole.SUB_ADMIN.value
-        and owner is not None
-        and owner.role == UserRole.USER.value
-        and owner.assigned_sub_admin_id == actor.id
-    )
+def _is_sub_admin_for_user(actor: User, owner: User | None) -> bool:
+    return actor.role == UserRole.SUB_ADMIN.value and owner is not None and owner.role == UserRole.USER.value
 
 
 def _sender_name(message: Message, actor: User) -> str:
@@ -155,7 +150,7 @@ def _require_visible(db: Session, actor: User, conversation_id: int) -> Conversa
     conversation = _load_conversation(db, conversation_id)
     if actor.role == UserRole.USER.value and conversation.user_id == actor.id:
         return conversation
-    if _is_assigned_sub_admin(actor, conversation.user):
+    if _is_sub_admin_for_user(actor, conversation.user):
         return conversation
     raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Chat not found")
 
@@ -287,11 +282,7 @@ def list_conversations(db: Session, actor: User, query: str | None) -> list[Conv
             db.scalars(
                 select(Conversation)
                 .join(User, User.id == Conversation.user_id)
-                .where(
-                    User.role == UserRole.USER.value,
-                    User.assigned_sub_admin_id == actor.id,
-                    has_message,
-                )
+                .where(User.role == UserRole.USER.value, has_message)
                 .options(selectinload(Conversation.user), selectinload(Conversation.members))
             ).unique().all()
         )
