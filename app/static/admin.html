@@ -323,6 +323,7 @@
     let chatReload = false;
     let chatTicket = 0;
     let shownLatestId = null;
+    let shownRevision = null;
 
     function storeSession(value) {
       token = value;
@@ -337,6 +338,7 @@
       inbox = [];
       inboxSeen = new Map();
       shownLatestId = null;
+      shownRevision = null;
       stopInbox();
       localStorage.removeItem("admin_token");
       document.cookie = "chat_session=; Path=/; Max-Age=0; SameSite=Lax";
@@ -597,12 +599,13 @@
       inbox = next;
       renderChatUsers();
       const open = next.find((item) => item.user_id === selectedChatUserId);
-      if (!open || !open.latest_message_id || open.latest_message_id === shownLatestId || chatReload) return;
+      if (!open || !open.revision || open.revision === shownRevision || chatReload) return;
       chatReload = true;
       try {
         await openChat(chatPerson(open), true);
         if (selectedChatUserId === open.user_id) {
           shownLatestId = open.latest_message_id;
+          shownRevision = open.revision;
           await markChatRead(open.conversation_id);
         }
       } finally {
@@ -642,6 +645,7 @@
         if (item.unread && !active) button.append(el("span", "chat-badge", String(item.unread)));
         button.addEventListener("click", () => {
           shownLatestId = item.latest_message_id;
+          shownRevision = item.revision;
           openChat(chatPerson(item)).then(() => markChatRead(item.conversation_id));
         });
         list.append(button);

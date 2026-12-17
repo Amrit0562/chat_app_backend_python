@@ -89,6 +89,7 @@ class ChatInboxItem(BaseModel):
     unread: int
     preview: str | None
     latest_message_id: int | None
+    revision: str
     sent_at: datetime | None
 
     @field_serializer("sent_at")

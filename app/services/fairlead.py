@@ -343,6 +343,7 @@ def _panel_message(conversation: Conversation, message: Message) -> dict:
         body["download_url"] = stored.url
         body["url"] = stored.url
         body["attachment"] = {"url": stored.url, "name": stored.name}
+        body["metadata"] = {"name": stored.name, "size_bytes": stored.size_bytes}
     return body
 
 
@@ -404,8 +405,19 @@ def _copy_panel_message(db: Session, data: dict) -> None:
     conversation = _conversation_for_channel(db, message["channel_id"])
     if conversation is None:
         return
+    if conversation.fairlead_channel_id is None:
+        conversation.fairlead_channel_id = message["channel_id"]
     sender = _panel_sender(db, message.get("sender"), conversation)
     if sender is None:
+        return
+    uploaded = _uploaded_message(db, conversation, message.get("file_reference"))
+    if uploaded is not None:
+        if uploaded.fairlead_id is None:
+            uploaded.fairlead_id = message["id"]
+        if isinstance(message.get("text"), str) and message["text"]:
+            uploaded.text = message["text"]
+        uploaded.sender_id = sender.id
+        conversation.updated_at = uploaded.created_at
         return
     text = message.get("text") if isinstance(message.get("text"), str) else ""
     row = Message(
@@ -539,19 +551,101 @@ def _safe_name(name: str | None) -> str | None:
     return base
 
 
-def store_upload(db: Session, channel: str, file_id: str, content: bytes) -> None:
+def store_upload(
+    db: Session,
+    channel: str,
+    file_id: str,
+    content: bytes,
+    *,
+    sender: User | None = None,
+    content_type: str | None = None,
+) -> None:
     upload = db.get(FairleadUpload, f"{channel}/{file_id}")
     if upload is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Upload slot not found.")
     if len(content) != upload.size_bytes:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="The upload size does not match the slot.")
-    media_type = mimetypes.guess_type(upload.name or "")[0] or "application/octet-stream"
+    media_type = _upload_content_type(content_type, upload.name)
     if spaces.configured():
         spaces.put_bytes(channel, file_id, content, media_type)
+    else:
+        path = STORAGE_DIR / channel / file_id
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content)
+    try:
+        _record_chat_file(db, channel, file_id, upload, content, media_type, sender)
+        db.commit()
+    except Exception:
+        db.rollback()
+        logger.warning("Could not save the uploaded file %s on the user thread.", f"{channel}/{file_id}")
+
+
+def _upload_content_type(header: str | None, name: str | None) -> str:
+    if isinstance(header, str) and header.strip():
+        return header.split(";", 1)[0].strip() or "application/octet-stream"
+    return mimetypes.guess_type(name or "")[0] or "application/octet-stream"
+
+
+def _chat_file_key(conversation_id: int, file_id: str) -> str:
+    if spaces.configured():
+        return spaces.storage_key(f"messages/{conversation_id}/{file_id}")
+    return f"fairlead/messages/{conversation_id}/{file_id}"
+
+
+def _record_chat_file(
+    db: Session,
+    channel: str,
+    file_id: str,
+    upload: FairleadUpload,
+    content: bytes,
+    media_type: str,
+    sender: User | None,
+) -> None:
+    """Keep a widget upload on the same thread as a phone file, in Spaces when it is configured."""
+    conversation = _conversation_for_channel(db, channel)
+    if conversation is None or conversation.user is None:
         return
-    path = STORAGE_DIR / channel / file_id
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(content)
+    key = _chat_file_key(conversation.id, file_id)
+    if db.scalar(select(MessageFile.id).where(MessageFile.object_key == key)) is not None:
+        return
+    actor = sender if sender is not None and sender.is_active else conversation.user
+    if spaces.configured():
+        spaces.put_object(key, content, media_type)
+        url = spaces.public_url(key)
+    else:
+        url = _signed_file_url("files", "GET", channel, file_id)
+    now = datetime.now(timezone.utc)
+    row = Message(
+        conversation_id=conversation.id,
+        sender_id=actor.id,
+        text="",
+        created_at=now,
+    )
+    conversation.updated_at = now
+    db.add(row)
+    db.flush()
+    db.add(
+        MessageFile(
+            message_id=row.id,
+            type=upload.type if upload.type in MEDIA_TYPES else "file",
+            name=upload.name,
+            content_type=media_type,
+            size_bytes=len(content),
+            object_key=key,
+            url=url,
+            created_at=now,
+        )
+    )
+
+
+def _uploaded_message(db: Session, conversation: Conversation, reference: object) -> Message | None:
+    if not isinstance(reference, str) or FILE_REFERENCE.fullmatch(reference) is None:
+        return None
+    _channel, file_id = reference.split("/", 1)
+    stored = db.scalar(select(MessageFile).where(MessageFile.object_key == _chat_file_key(conversation.id, file_id)))
+    if stored is None:
+        return None
+    return db.get(Message, stored.message_id)
 
 
 def stored_file(db: Session, channel: str, file_id: str) -> tuple[bytes, str | None, str]:

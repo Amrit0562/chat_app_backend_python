@@ -4,8 +4,11 @@ from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import Response
 from sqlalchemy.orm import Session
 
+from app.api.auth import CHAT_SESSION_COOKIE
 from app.core.config import settings
+from app.core.security import read_user_id
 from app.db.database import get_db
+from app.models.user import User
 from app.services.fairlead import (
     CHANNEL_ID,
     FILE_ID,
@@ -35,6 +38,17 @@ def _json_object(body: bytes) -> dict:
     if not isinstance(parsed, dict):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="The body must be a JSON object.")
     return parsed
+
+
+def _upload_sender(request: Request, db: Session) -> User | None:
+    raw = request.cookies.get(CHAT_SESSION_COOKIE)
+    user_id = read_user_id(raw) if raw else None
+    if user_id is None:
+        return None
+    user = db.get(User, user_id)
+    if user is None or not user.is_active:
+        return None
+    return user
 
 
 def _file_access(method: str, channel: str, file_id: str, expires: int, signature: str) -> None:
@@ -76,7 +90,14 @@ async def upload_file(
     db: Session = Depends(get_db),
 ) -> Response:
     _file_access("PUT", channel, file_id, expires, signature)
-    store_upload(db, channel, file_id, await request.body())
+    store_upload(
+        db,
+        channel,
+        file_id,
+        await request.body(),
+        sender=_upload_sender(request, db),
+        content_type=request.headers.get("content-type"),
+    )
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 

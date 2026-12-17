@@ -159,6 +159,158 @@ def test_message_files_are_stored_in_spaces(client, monkeypatch):
     settings.do_spaces_secret_access_key = ""
 
 
+def test_widget_media_and_text_are_stored_on_the_user_thread(client, monkeypatch):
+    from sqlalchemy import select
+
+    from app.db.database import SessionLocal
+    from app.models.chat import Conversation
+
+    settings.fairlead_webhook_secret = SECRET
+    settings.do_spaces_access_key_id = "key"
+    settings.do_spaces_secret_access_key = "secret"
+    settings.do_spaces_bucket = "bkp-v1"
+    settings.do_spaces_endpoint = "https://blr1.digitaloceanspaces.com"
+    settings.do_spaces_prefix = "bkp-v1/chat_app"
+    stored: dict[str, bytes] = {}
+
+    def put_bytes(channel: str, file_id: str, content: bytes, content_type: str) -> None:
+        stored[f"{channel}/{file_id}"] = content
+
+    def put_object(key: str, content: bytes, content_type: str) -> None:
+        assert content_type == "image/png"
+        stored[key] = content
+
+    monkeypatch.setattr("app.services.spaces.put_bytes", put_bytes)
+    monkeypatch.setattr("app.services.spaces.put_object", put_object)
+    try:
+        registered = client.post(
+            "/api/auth/register",
+            json={
+                "username": "mediauser",
+                "email": "mediauser@example.com",
+                "password": "password123",
+                "display_name": "Media User",
+            },
+        )
+        assert registered.status_code == 201, registered.text
+        user = registered.json()["user"]
+        user_token = registered.json()["access_token"]
+        super_login = client.post(
+            "/api/auth/login",
+            json={"username": "superadmin", "password": "ChangeMe123!"},
+        )
+        assert super_login.status_code == 200, super_login.text
+        created = client.post(
+            "/api/admin/users",
+            headers={"Authorization": f"Bearer {super_login.json()['access_token']}"},
+            json={
+                "username": "mediasub",
+                "email": "mediasub@example.com",
+                "password": "password123",
+                "display_name": "Media Sub",
+                "role": "sub_admin",
+            },
+        )
+        assert created.status_code == 201, created.text
+        sub_login = client.post("/api/auth/login", json={"username": "mediasub", "password": "password123"})
+        sub_token = sub_login.json()["access_token"]
+        sub_id = sub_login.json()["user"]["id"]
+        opened = client.get("/api/conversations", headers={"Authorization": f"Bearer {user_token}"})
+        thread_id = opened.json()[0]["id"]
+        db = SessionLocal()
+        try:
+            conversation = db.scalar(select(Conversation).where(Conversation.id == thread_id))
+            conversation.fairlead_channel_id = "mediachan"
+            db.commit()
+        finally:
+            db.close()
+
+        client.cookies.set("chat_session", sub_token)
+        reserved = _post(
+            client,
+            "/fairlead/media",
+            {"channel_id": "mediachan", "type": "image", "size_bytes": 5, "name": "photo.png"},
+        )
+        assert reserved.status_code == 200, reserved.text
+        slot = reserved.json()
+        parsed = urlparse(slot["upload_url"])
+        uploaded = client.put(
+            f"{parsed.path}?{parsed.query}",
+            content=b"hello",
+            headers={"Content-Type": "image/png"},
+        )
+        assert uploaded.status_code == 204, uploaded.text
+        client.cookies.clear()
+
+        phone = client.get(f"/api/conversations/{thread_id}/messages", headers={"Authorization": f"Bearer {user_token}"})
+        assert phone.status_code == 200, phone.text
+        messages = phone.json()["messages"]
+        assert len(messages) == 1
+        assert messages[0]["files"][0]["type"] == "image"
+        assert messages[0]["files"][0]["url"].startswith(
+            f"https://bkp-v1.blr1.digitaloceanspaces.com/bkp-v1/chat_app/messages/{thread_id}/"
+        )
+        assert messages[0]["sender_name"] == "Platform Admin"
+        assert messages[0]["is_mine"] is False
+
+        saved = _post(
+            client,
+            "/fairlead/webhook",
+            {
+                "id": "evt_media_1",
+                "event": "message.created",
+                "data": {
+                    "channel": {"id": "mediachan", "external_id": f"user-{user['id']}"},
+                    "message": {
+                        "id": "msgphoto",
+                        "channel_id": "mediachan",
+                        "type": "image",
+                        "text": "The receipt",
+                        "file_reference": slot["file_reference"],
+                        "sender": {"id": str(sub_id), "display_name": "Media Sub"},
+                        "created_at": "2026-12-17T12:00:00Z",
+                    },
+                },
+            },
+        )
+        assert saved.status_code == 204, saved.text
+        noted = _post(
+            client,
+            "/fairlead/webhook",
+            {
+                "id": "evt_media_text",
+                "event": "message.created",
+                "data": {
+                    "channel": {"id": "mediachan", "external_id": f"user-{user['id']}"},
+                    "message": {
+                        "id": "msgnote",
+                        "channel_id": "mediachan",
+                        "type": "text",
+                        "text": "I can see it",
+                        "sender": {"id": str(sub_id), "display_name": "Media Sub"},
+                        "created_at": "2026-12-17T12:01:00Z",
+                    },
+                },
+            },
+        )
+        assert noted.status_code == 204, noted.text
+
+        history = _post(client, "/fairlead/history", {"channel_id": "mediachan", "direction": "before", "limit": 50})
+        assert history.status_code == 200, history.text
+        rows = history.json()["data"]
+        assert [row["id"] for row in rows] == ["msgphoto", "msgnote"]
+        assert rows[0]["type"] == "image"
+        assert rows[0]["text"] == "The receipt"
+        assert rows[0]["download_url"] == messages[0]["files"][0]["url"]
+        assert rows[0]["metadata"]["size_bytes"] == 5
+        assert rows[1]["text"] == "I can see it"
+        again = client.get(f"/api/conversations/{thread_id}/messages", headers={"Authorization": f"Bearer {user_token}"})
+        assert len(again.json()["messages"]) == 2
+    finally:
+        settings.do_spaces_access_key_id = ""
+        settings.do_spaces_secret_access_key = ""
+
+
 def test_login_still_works_when_fairlead_is_not_configured(client):
     settings.fairlead_server_key = ""
     settings.fairlead_url = ""

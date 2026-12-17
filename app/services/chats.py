@@ -314,6 +314,7 @@ def list_inbox(db: Session, actor: User) -> list[ChatInboxItem]:
                 unread=unread_by_conversation.get(conversation.id, 0) if conversation is not None else 0,
                 preview=_preview_text(latest) if latest is not None else None,
                 latest_message_id=latest.id if latest is not None else None,
+                revision=f"{latest.id}:{latest.fairlead_id or ''}" if latest is not None else "0",
                 sent_at=latest.created_at if latest is not None else None,
             )
         )
