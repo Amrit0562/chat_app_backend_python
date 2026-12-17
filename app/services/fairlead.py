@@ -341,6 +341,7 @@ def _panel_message(conversation: Conversation, message: Message) -> dict:
     if stored is not None:
         body["type"] = stored.type
         body["download_url"] = stored.url
+        body["url"] = stored.url
         body["attachment"] = {"url": stored.url, "name": stored.name}
     return body
 
@@ -357,13 +358,15 @@ def mirror_to_panel(db: Session, message: Message) -> None:
         )
         if conversation is None or conversation.user is None:
             return
-        sub_admins = list(
-            db.scalars(
-                select(User).where(User.role == UserRole.SUB_ADMIN.value, User.is_active.is_(True)).order_by(User.id)
-            ).all()
-        )
-        channel_id = sync_support_channel(db, conversation, conversation.user, sub_admins)
-        db.commit()
+        channel_id = conversation.fairlead_channel_id
+        if not channel_id:
+            sub_admins = list(
+                db.scalars(
+                    select(User).where(User.role == UserRole.SUB_ADMIN.value, User.is_active.is_(True)).order_by(User.id)
+                ).all()
+            )
+            channel_id = sync_support_channel(db, conversation, conversation.user, sub_admins)
+            db.commit()
         if channel_id is None or message.files:
             return
         text = (message.text or "").strip()
@@ -390,6 +393,11 @@ def _copy_panel_message(db: Session, data: dict) -> None:
         return
     client_message_id = message.get("client_message_id")
     if isinstance(client_message_id, str) and client_message_id.startswith("native-"):
+        native_key = client_message_id.removeprefix("native-")
+        if native_key.isdigit():
+            existing = db.get(Message, int(native_key))
+            if existing is not None and existing.fairlead_id is None:
+                existing.fairlead_id = message["id"]
         return
     if db.scalar(select(Message.id).where(Message.fairlead_id == message["id"])) is not None:
         return
@@ -441,13 +449,17 @@ def _copy_panel_file(db: Session, message: Message, reference: object, media_typ
     except HTTPException:
         return
     kind = media_type if isinstance(media_type, str) and media_type in MEDIA_TYPES else "file"
-    if spaces.configured():
-        key = spaces.storage_key(f"messages/{message.conversation_id}/{file_id}")
-        spaces.put_object(key, content, content_type)
-        url = spaces.public_url(key)
-    else:
-        key = f"fairlead/{reference}"
-        url = _signed_file_url("files", "GET", channel, file_id)
+    try:
+        if spaces.configured():
+            key = spaces.storage_key(f"messages/{message.conversation_id}/{file_id}")
+            spaces.put_object(key, content, content_type)
+            url = spaces.public_url(key)
+        else:
+            key = f"fairlead/{reference}"
+            url = _signed_file_url("files", "GET", channel, file_id)
+    except Exception:
+        logger.warning("Could not store the file for message %s.", message.id)
+        return
     db.add(
         MessageFile(
             message_id=message.id,

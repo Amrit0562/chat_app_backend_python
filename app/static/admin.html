@@ -159,7 +159,9 @@
     .chat-list { padding: 12px; }
     .chat-list input { margin-bottom: 8px; }
     .chat-user {
-      display: block;
+      display: flex;
+      align-items: flex-start;
+      gap: 8px;
       width: 100%;
       text-align: left;
       border: 0;
@@ -167,8 +169,28 @@
       background: transparent;
       padding: 10px 12px;
     }
-    .chat-user strong { display: block; }
+    .chat-copy { min-width: 0; flex: 1; }
+    .chat-user strong, .chat-user .preview { display: block; }
+    .chat-user .preview {
+      color: var(--muted);
+      font-size: 13px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .chat-user.unread strong { font-weight: 700; }
     .chat-user.active { background: #e8f1ff; }
+    .chat-badge {
+      min-width: 1.25rem;
+      height: 1.25rem;
+      padding: 0 6px;
+      border-radius: 999px;
+      background: var(--accent);
+      color: white;
+      font-size: 12px;
+      line-height: 1.25rem;
+      text-align: center;
+    }
     .chat-slot { min-height: 520px; padding: 16px; }
     .chat-slot .fairlead-widget {
       width: 100%;
@@ -295,6 +317,12 @@
     let users = [];
     let toastTimer = null;
     let selectedChatUserId = null;
+    let inbox = [];
+    let inboxSeen = new Map();
+    let inboxTimer = null;
+    let chatReload = false;
+    let chatTicket = 0;
+    let shownLatestId = null;
 
     function storeSession(value) {
       token = value;
@@ -306,6 +334,10 @@
       token = "";
       currentUser = null;
       selectedChatUserId = null;
+      inbox = [];
+      inboxSeen = new Map();
+      shownLatestId = null;
+      stopInbox();
       localStorage.removeItem("admin_token");
       document.cookie = "chat_session=; Path=/; Max-Age=0; SameSite=Lax";
     }
@@ -517,33 +549,113 @@
       renderTable();
     }
 
+    function stopInbox() {
+      clearInterval(inboxTimer);
+      inboxTimer = null;
+      document.title = "Admin · Chat App";
+    }
+
+    function chatPerson(item) {
+      return {
+        id: item.user_id,
+        display_name: item.display_name,
+        username: item.username,
+        conversation_id: item.conversation_id,
+        latest_message_id: item.latest_message_id,
+      };
+    }
+
+    async function markChatRead(conversationId) {
+      if (!conversationId) return;
+      await api("POST", "/api/conversations/" + conversationId + "/read");
+    }
+
+    async function refreshInbox() {
+      const result = await api("GET", "/api/admin/inbox");
+      if (result.status === 401) {
+        signOut();
+        showLogin("Your session expired. Sign in again.");
+        return;
+      }
+      if (!result.ok) return;
+      const next = result.data;
+      let unseen = 0;
+      for (const item of next) {
+        unseen += item.unread || 0;
+        const previous = inboxSeen.get(item.user_id);
+        if (
+          previous &&
+          item.latest_message_id &&
+          item.latest_message_id !== previous &&
+          item.user_id !== selectedChatUserId
+        ) {
+          toast("New message from " + item.display_name);
+        }
+        if (item.latest_message_id) inboxSeen.set(item.user_id, item.latest_message_id);
+      }
+      document.title = unseen ? "(" + unseen + ") Admin · Chat App" : "Admin · Chat App";
+      inbox = next;
+      renderChatUsers();
+      const open = next.find((item) => item.user_id === selectedChatUserId);
+      if (!open || !open.latest_message_id || open.latest_message_id === shownLatestId || chatReload) return;
+      chatReload = true;
+      try {
+        await openChat(chatPerson(open), true);
+        if (selectedChatUserId === open.user_id) {
+          shownLatestId = open.latest_message_id;
+          await markChatRead(open.conversation_id);
+        }
+      } finally {
+        chatReload = false;
+      }
+    }
+
+    function startInbox() {
+      stopInbox();
+      refreshInbox();
+      inboxTimer = setInterval(refreshInbox, 2000);
+    }
+
     function renderChatUsers() {
       const query = document.getElementById("chat-search").value.trim().toLowerCase();
       const list = document.getElementById("chat-users");
-      const visible = users.filter((user) => {
+      const visible = inbox.filter((item) => {
         if (!query) return true;
-        return [user.display_name, user.username, user.email].join(" ").toLowerCase().includes(query);
+        return [item.display_name, item.username].join(" ").toLowerCase().includes(query);
       });
       list.replaceChildren();
       if (!visible.length) {
         list.append(el("p", "sub", "No users yet."));
         return;
       }
-      for (const user of visible) {
-        const button = el("button", "chat-user" + (user.id === selectedChatUserId ? " active" : ""), "");
+      for (const item of visible) {
+        const active = item.user_id === selectedChatUserId;
+        const button = el("button", "chat-user" + (active ? " active" : "") + (item.unread ? " unread" : ""), "");
         button.type = "button";
-        button.append(el("strong", null, user.display_name), el("span", "sub", "@" + user.username));
-        button.addEventListener("click", () => openChat(user));
+        const copy = el("div", "chat-copy");
+        copy.append(
+          el("strong", null, item.display_name),
+          el("span", "sub", "@" + item.username),
+          el("span", "preview", item.preview || "No messages yet"),
+        );
+        button.append(copy);
+        if (item.unread && !active) button.append(el("span", "chat-badge", String(item.unread)));
+        button.addEventListener("click", () => {
+          shownLatestId = item.latest_message_id;
+          openChat(chatPerson(item)).then(() => markChatRead(item.conversation_id));
+        });
         list.append(button);
       }
     }
 
-    async function openChat(user) {
+    async function openChat(user, quiet) {
+      const ticket = ++chatTicket;
       selectedChatUserId = user.id;
       renderChatUsers();
       const slot = document.getElementById("chat-slot");
-      slot.replaceChildren(el("p", "lede", "Opening chat with " + user.display_name + "…"));
+      if (!quiet) slot.replaceChildren(el("p", "lede", "Opening chat with " + user.display_name + "…"));
       const result = await api("GET", "/api/admin/chat-widget?user_id=" + user.id);
+      if (ticket !== chatTicket) return;
       if (result.status === 401) {
         signOut();
         showLogin("Your session expired. Sign in again.");
@@ -556,7 +668,8 @@
       const config = result.data;
       slot.replaceChildren();
       const script = document.createElement("script");
-      script.src = config.script_url;
+      const version = "v=" + Date.now();
+      script.src = config.script_url + (config.script_url.includes("?") ? "&" : "?") + version;
       script.dataset.channel = config.channel_id;
       script.dataset.api = config.api_url;
       script.dataset.tokenUrl = config.token_url;
@@ -586,7 +699,7 @@
       document.getElementById("who").textContent = user.display_name + " · " + roleLabel(user.role);
       document.getElementById("chat-view").hidden = false;
       document.getElementById("admin-main").hidden = true;
-      await loadUsers();
+      startInbox();
     }
 
     async function showDashboard(user) {

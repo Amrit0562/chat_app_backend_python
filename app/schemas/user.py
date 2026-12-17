@@ -81,6 +81,25 @@ class ChatWidgetOut(BaseModel):
     scheme: str
 
 
+class ChatInboxItem(BaseModel):
+    user_id: int
+    conversation_id: int | None
+    display_name: str
+    username: str
+    unread: int
+    preview: str | None
+    latest_message_id: int | None
+    sent_at: datetime | None
+
+    @field_serializer("sent_at")
+    def serialize_sent_at(self, value: datetime | None) -> str | None:
+        if value is None:
+            return None
+        if value.tzinfo is None:
+            value = value.replace(tzinfo=timezone.utc)
+        return value.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
 class RoleOption(BaseModel):
     value: str
     label: str

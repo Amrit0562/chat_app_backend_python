@@ -285,6 +285,38 @@ def test_opening_chat_puts_every_sub_admin_on_the_fairlead_channel(client, monke
         settings.fairlead_ws_scheme = "https"
 
 
+def test_sub_admin_inbox_shows_a_preview_and_unread_count(client):
+    token, user = _register(client, "leila2", "Leila Two")
+    super_token, _super = _login(client, "superadmin", "ChangeMe123!")
+    sub_token, _sub = _create_staff(client, super_token, "kofi2", "Kofi Two", "sub_admin")
+    admin_token, _admin = _create_staff(client, super_token, "ada3", "Ada Three", "admin")
+    opened = client.get("/api/conversations", headers=_auth(token))
+    thread_id = opened.json()[0]["id"]
+    sent = client.post(
+        f"/api/conversations/{thread_id}/messages",
+        headers=_auth(token),
+        json={"text": "The gate code changed"},
+    )
+    assert sent.status_code == 201, sent.text
+
+    refused = client.get("/api/admin/inbox", headers=_auth(admin_token))
+    assert refused.status_code == 403
+
+    inbox = client.get("/api/admin/inbox", headers=_auth(sub_token))
+    assert inbox.status_code == 200, inbox.text
+    row = next(item for item in inbox.json() if item["user_id"] == user["id"])
+    assert row["preview"] == "The gate code changed"
+    assert row["unread"] == 1
+    assert row["latest_message_id"] == sent.json()["id"]
+    assert row["conversation_id"] == thread_id
+
+    read = client.post(f"/api/conversations/{thread_id}/read", headers=_auth(sub_token))
+    assert read.status_code == 200, read.text
+    cleared = client.get("/api/admin/inbox", headers=_auth(sub_token))
+    row = next(item for item in cleared.json() if item["user_id"] == user["id"])
+    assert row["unread"] == 0
+
+
 def test_phone_chats_show_in_the_panel_and_panel_replies_reach_the_phone(client, monkeypatch):
     import hashlib
     import hmac
@@ -368,6 +400,46 @@ def test_phone_chats_show_in_the_panel_and_panel_replies_reach_the_phone(client,
         assert [row["text"] for row in rows] == ["The receipt is missing", "Here it is"]
         assert rows[1]["type"] == "image"
         assert rows[1]["download_url"] == filed.json()["files"][0]["url"]
+        assert rows[1]["url"] == rows[1]["download_url"]
+
+        again = client.post(
+            f"/api/conversations/{thread_id}/messages",
+            headers=_auth(token),
+            json={"text": "Sending the gate code"},
+        )
+        assert again.status_code == 201, again.text
+        channel_posts = [call for call in calls if call[0] == "POST" and call[1].endswith("/channels")]
+        message_posts = [call for call in calls if call[0] == "POST" and call[1].endswith("/messages")]
+        assert len(channel_posts) == 1
+        assert len(message_posts) == 2
+
+        echo_body = {
+            "id": "evt_echo",
+            "event": "message.created",
+            "data": {
+                "channel": {"id": "chan-leila", "external_id": f"user-{user['id']}"},
+                "message": {
+                    "id": "fl-text",
+                    "channel_id": "chan-leila",
+                    "type": "text",
+                    "text": "The receipt is missing",
+                    "client_message_id": f"native-{sent.json()['id']}",
+                    "sender": {"id": str(user["id"]), "display_name": "Leila Mensah"},
+                    "created_at": "2026-12-17T08:00:00Z",
+                },
+            },
+        }
+        echo_raw = json.dumps(echo_body).encode()
+        echo_stamp = str(int(time.time()))
+        echo_digest = hmac.new(b"whsec_test", f"{echo_stamp}.".encode() + echo_raw, hashlib.sha256).hexdigest()
+        echo = client.post(
+            "/fairlead/webhook",
+            content=echo_raw,
+            headers={"Fairlead-Signature": f"t={echo_stamp},v1={echo_digest}"},
+        )
+        assert echo.status_code == 204, echo.text
+        linked = signed({"channel_id": "chan-leila", "direction": "before", "limit": 50})
+        assert [row["id"] for row in linked.json()["data"]].count("fl-text") == 1
 
         reply_body = {
             "id": "evt_reply",

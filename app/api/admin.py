@@ -21,13 +21,14 @@ from app.schemas import (
     AdminCreateUser,
     AdminMeta,
     AdminUserOut,
+    ChatInboxItem,
     ChatWidgetOut,
     RoleOption,
     RoleUpdateRequest,
     UserPublic,
 )
 from app.services.accounts import add_user
-from app.services.chats import ensure_user_thread
+from app.services.chats import ensure_user_thread, list_inbox
 from app.services.fairlead import FairleadError, sync_support_channel, widget_settings
 
 logger = logging.getLogger("uvicorn.error")
@@ -131,6 +132,13 @@ def update_role(
         target.role,
     )
     return to_admin_user(actor, target)
+
+
+@router.get("/inbox", response_model=list[ChatInboxItem], summary="User chats with a preview and unread count")
+def inbox(actor: User = Depends(require_admin), db: Session = Depends(get_db)) -> list[ChatInboxItem]:
+    if actor.role != UserRole.SUB_ADMIN.value:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only a sub admin can open the chat inbox")
+    return list_inbox(db, actor)
 
 
 @router.get("/chat-widget", response_model=ChatWidgetOut, summary="Fairlead chat panel for one user")

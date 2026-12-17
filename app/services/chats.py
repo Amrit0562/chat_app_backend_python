@@ -13,6 +13,7 @@ from app.core.roles import UserRole
 from app.models.chat import Conversation, ConversationMember, Message, MessageFile
 from app.models.user import User
 from app.schemas.chat import ConversationOut, MessageFileOut, MessageOut, MessagePage
+from app.schemas.user import ChatInboxItem
 from app.services import spaces
 
 PLATFORM_NAME = "Platform Admin"
@@ -269,6 +270,61 @@ def _matches(item: ConversationOut, term: str) -> bool:
     if term in item.title.lower() or term in item.subtitle.lower():
         return True
     return item.latest is not None and term in item.latest.text.lower()
+
+
+def _preview_text(message: Message) -> str:
+    stored = next((item for item in message.files if item.deleted_at is None), None)
+    caption = (message.text or "").strip()
+    if stored is None:
+        return caption
+    label = {"image": "Photo", "audio": "Voice message", "video": "Video"}.get(stored.type, stored.name or "File")
+    if caption and caption != stored.name:
+        return f"{label}: {caption}"
+    return label
+
+
+def list_inbox(db: Session, actor: User) -> list[ChatInboxItem]:
+    """Every user, with the latest message preview and how many are still unread."""
+    people = list(
+        db.scalars(select(User).where(User.role == UserRole.USER.value).order_by(User.display_name, User.id)).all()
+    )
+    if not people:
+        return []
+    conversations = list(
+        db.scalars(
+            select(Conversation)
+            .where(Conversation.user_id.in_([person.id for person in people]))
+            .options(selectinload(Conversation.members))
+        ).all()
+    )
+    by_user = {conversation.user_id: conversation for conversation in conversations}
+    ids = [conversation.id for conversation in conversations]
+    latest_by_conversation = _latest_by_conversation(db, ids)
+    unread_by_conversation = _unread_by_conversation(db, actor.id, ids)
+    items: list[ChatInboxItem] = []
+    for person in people:
+        conversation = by_user.get(person.id)
+        latest = latest_by_conversation.get(conversation.id) if conversation is not None else None
+        items.append(
+            ChatInboxItem(
+                user_id=person.id,
+                conversation_id=conversation.id if conversation is not None else None,
+                display_name=person.display_name,
+                username=person.username,
+                unread=unread_by_conversation.get(conversation.id, 0) if conversation is not None else 0,
+                preview=_preview_text(latest) if latest is not None else None,
+                latest_message_id=latest.id if latest is not None else None,
+                sent_at=latest.created_at if latest is not None else None,
+            )
+        )
+    items.sort(
+        key=lambda item: (
+            item.sent_at is None,
+            -(_aware(item.sent_at).timestamp() if item.sent_at is not None else 0),
+            item.display_name.lower(),
+        )
+    )
+    return items
 
 
 def list_conversations(db: Session, actor: User, query: str | None) -> list[ConversationOut]:
