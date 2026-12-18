@@ -1,4 +1,5 @@
 from app.core.config import settings
+from app.services import spaces
 
 
 def _auth(token: str) -> dict[str, str]:
@@ -85,3 +86,19 @@ def test_a_support_file_is_stored_in_spaces_and_the_database(client, monkeypatch
         assert kept.json()[0]["url"] == body["files"][0]["url"]
     finally:
         _disable_spaces()
+
+
+def test_uploaded_objects_are_publicly_readable(monkeypatch):
+    captured: dict = {}
+
+    class _Client:
+        def put_object(self, **kwargs):
+            captured.update(kwargs)
+
+    monkeypatch.setattr(spaces, "_client", lambda: _Client())
+    key = "bkp-v1/chat_app/messages/1/photo"
+    spaces.put_object(key, b"image", "image/jpeg")
+    assert captured["Bucket"] == settings.do_spaces_bucket
+    assert captured["Key"] == key
+    assert captured["ACL"] == "public-read"
+    assert captured["ContentType"] == "image/jpeg"

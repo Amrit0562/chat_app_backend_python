@@ -52,6 +52,7 @@ def put_object(key: str, content: bytes, content_type: str) -> None:
         Body=content,
         ContentType=content_type,
         ContentLength=len(content),
+        ACL="public-read",
     )
 
 
