@@ -555,8 +555,10 @@ def send_file(
     content_type: str | None,
     content: bytes,
     text: str,
+    reply_to_id: int | None = None,
 ) -> MessageOut:
     conversation = _require_visible(db, actor, conversation_id)
+    reply_target = _reply_target(db, conversation, reply_to_id)
     if not spaces.configured():
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="File storage is not configured.")
     if not content:
@@ -578,6 +580,7 @@ def send_file(
         conversation_id=conversation.id,
         sender_id=actor.id,
         text=caption,
+        reply_to_id=reply_target,
         created_at=now,
     )
     conversation.updated_at = now
@@ -695,8 +698,7 @@ def panel_message(db: Session, actor: User, reference: str) -> tuple[Conversatio
     return _require_visible(db, actor, message.conversation_id), message
 
 
-def edit_panel_message(db: Session, actor: User, reference: str, text: str) -> None:
-    _conversation, message = panel_message(db, actor, reference)
+def _apply_edit(db: Session, actor: User, message: Message, text: str) -> None:
     if message.sender_id != actor.id:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="You can only edit your own messages.")
     if live_file(message) is not None:
@@ -705,6 +707,25 @@ def edit_panel_message(db: Session, actor: User, reference: str, text: str) -> N
         message.text = text
         message.edited_at = _utcnow()
         db.commit()
+
+
+def edit_panel_message(db: Session, actor: User, reference: str, text: str) -> None:
+    _conversation, message = panel_message(db, actor, reference)
+    _apply_edit(db, actor, message, text)
+
+
+def edit_message(db: Session, actor: User, conversation_id: int, message_id: int, text: str) -> MessageOut:
+    """Edit a text message from the phone app. Only the sender can change it."""
+    conversation = _require_visible(db, actor, conversation_id)
+    message = db.scalar(
+        select(Message)
+        .where(Message.id == message_id, Message.conversation_id == conversation.id, _visible_messages())
+        .options(selectinload(Message.files))
+    )
+    if message is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Message not found")
+    _apply_edit(db, actor, message, text)
+    return to_message(_reload(db, message.id), actor)
 
 
 def delete_panel_message(db: Session, actor: User, reference: str) -> None:

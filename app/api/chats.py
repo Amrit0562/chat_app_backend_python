@@ -1,3 +1,6 @@
+from functools import partial
+
+import anyio
 from fastapi import APIRouter, Depends, File, Form, Query, UploadFile, status
 from fastapi.responses import Response
 from sqlalchemy.orm import Session
@@ -5,9 +8,17 @@ from sqlalchemy.orm import Session
 from app.core.deps import get_current_user
 from app.db.database import get_db
 from app.models import User
-from app.schemas.chat import ConversationOut, MessageFileOut, MessageOut, MessagePage, SendMessageRequest
+from app.schemas.chat import (
+    ConversationOut,
+    EditMessageRequest,
+    MessageFileOut,
+    MessageOut,
+    MessagePage,
+    SendMessageRequest,
+)
 from app.services.chats import (
     delete_message,
+    edit_message,
     get_conversation,
     list_conversations,
     list_files,
@@ -79,17 +90,23 @@ async def post_file(
     conversation_id: int,
     file: UploadFile = File(),
     text: str = Form(""),
+    reply_to_id: int | None = Form(default=None, ge=1),
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> MessageOut:
-    return send_file(
-        db,
-        user,
-        conversation_id,
-        filename=file.filename,
-        content_type=file.content_type,
-        content=await file.read(),
-        text=text,
+    content = await file.read()
+    return await anyio.to_thread.run_sync(
+        partial(
+            send_file,
+            db,
+            user,
+            conversation_id,
+            filename=file.filename,
+            content_type=file.content_type,
+            content=content,
+            text=text,
+            reply_to_id=reply_to_id,
+        )
     )
 
 
@@ -119,6 +136,21 @@ def download_message_file(
     content, stored = read_file(db, user, conversation_id, file_id)
     headers = {"Content-Disposition": f'inline; filename="{stored.name}"'} if stored.name else None
     return Response(content, media_type=stored.content_type, headers=headers)
+
+
+@router.patch(
+    "/{conversation_id}/messages/{message_id}",
+    response_model=MessageOut,
+    summary="Edit your own text message on a support thread",
+)
+def change_message(
+    conversation_id: int,
+    message_id: int,
+    body: EditMessageRequest,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> MessageOut:
+    return edit_message(db, user, conversation_id, message_id, body.text)
 
 
 @router.delete(

@@ -200,3 +200,42 @@ def test_replies_show_the_quoted_message(client, panel):
     rows = _history(client, "replychan")
     assert rows[1]["reply_to"]["id"] == rows[0]["id"]
     assert rows[1]["reply_to"]["text"] == "Is it open?"
+
+
+def test_phone_edits_own_text_and_replies_with_a_photo(client, panel):
+    user_token, _user = _register(client, "phoneedit", "Phone Edit")
+    sub_token, _sub = _sub_admin(client, "phonesub", "Phone Sub")
+    thread_id = _thread(client, user_token, "phonechan")
+    typo = client.post(f"/api/conversations/{thread_id}/messages", headers=_auth(user_token), json={"text": "Helo"})
+    message_id = typo.json()["id"]
+
+    refused = client.patch(
+        f"/api/conversations/{thread_id}/messages/{message_id}",
+        headers=_auth(sub_token),
+        json={"text": "Nope"},
+    )
+    assert refused.status_code == 403
+    edited = client.patch(
+        f"/api/conversations/{thread_id}/messages/{message_id}",
+        headers=_auth(user_token),
+        json={"text": "Hello"},
+    )
+    assert edited.status_code == 200, edited.text
+    assert edited.json()["text"] == "Hello"
+    assert edited.json()["edited_at"]
+    assert _history(client, "phonechan")[0]["text"] == "Hello"
+
+    photo = client.post(
+        f"/api/conversations/{thread_id}/messages/files",
+        headers=_auth(sub_token),
+        files={"file": ("shot.png", b"image", "image/png")},
+        data={"text": "Like this?", "reply_to_id": str(message_id)},
+    )
+    assert photo.status_code == 201, photo.text
+    assert photo.json()["reply_to"]["text"] == "Hello"
+    blocked = client.patch(
+        f"/api/conversations/{thread_id}/messages/{photo.json()['id']}",
+        headers=_auth(sub_token),
+        json={"text": "Changed"},
+    )
+    assert blocked.status_code == 422

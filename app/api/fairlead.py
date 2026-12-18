@@ -1,5 +1,7 @@
 import json
+from functools import partial
 
+import anyio
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import Response
 from sqlalchemy.orm import Session
@@ -62,7 +64,7 @@ def _file_access(method: str, channel: str, file_id: str, expires: int, signatur
 async def webhook(request: Request, db: Session = Depends(get_db)) -> Response:
     body = await request.body()
     _signed_body(request, body)
-    receive_event(db, _json_object(body))
+    await anyio.to_thread.run_sync(receive_event, db, _json_object(body))
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
@@ -90,13 +92,17 @@ async def upload_file(
     db: Session = Depends(get_db),
 ) -> Response:
     _file_access("PUT", channel, file_id, expires, signature)
-    store_upload(
-        db,
-        channel,
-        file_id,
-        await request.body(),
-        sender=_upload_sender(request, db),
-        content_type=request.headers.get("content-type"),
+    content = await request.body()
+    await anyio.to_thread.run_sync(
+        partial(
+            store_upload,
+            db,
+            channel,
+            file_id,
+            content,
+            sender=_upload_sender(request, db),
+            content_type=request.headers.get("content-type"),
+        )
     )
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 

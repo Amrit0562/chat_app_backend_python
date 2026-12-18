@@ -95,6 +95,9 @@ def test_uploaded_objects_are_publicly_readable(monkeypatch):
         def put_object(self, **kwargs):
             captured.update(kwargs)
 
+        def close(self) -> None:
+            return None
+
     monkeypatch.setattr(spaces, "_client", lambda: _Client())
     key = "bkp-v1/chat_app/messages/1/photo"
     spaces.put_object(key, b"image", "image/jpeg")
