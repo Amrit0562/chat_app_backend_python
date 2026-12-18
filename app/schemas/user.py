@@ -84,6 +84,7 @@ class ChatWidgetOut(BaseModel):
 class ChatInboxItem(BaseModel):
     user_id: int
     conversation_id: int | None
+    channel_id: str | None = None
     display_name: str
     username: str
     unread: int

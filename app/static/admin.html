@@ -696,6 +696,21 @@
       script.dataset.port = String(config.port);
       script.dataset.scheme = config.scheme;
       script.dataset.theme = "light";
+      script.fairleadContacts = () => inbox
+        .filter((item) => item.user_id !== selectedChatUserId)
+        .map((item) => ({
+          id: String(item.user_id),
+          name: shownName(item.display_name),
+          channelId: item.channel_id || "",
+        }));
+      script.fairleadEnsureChannel = async (contact) => {
+        if (contact.channelId) return contact.channelId;
+        const ready = await api("GET", "/api/admin/chat-widget?user_id=" + contact.id);
+        if (!ready.ok) throw new Error(errorMessage(ready.data));
+        const person = inbox.find((item) => String(item.user_id) === String(contact.id));
+        if (person) person.channel_id = ready.data.channel_id;
+        return ready.data.channel_id;
+      };
       script.addEventListener("load", () => {
         if (window.FairleadWidget && script.dataset.fairleadMounted !== "true") {
           window.FairleadWidget.mountWidget(script);

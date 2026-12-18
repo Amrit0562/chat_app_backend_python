@@ -312,6 +312,7 @@ def list_inbox(db: Session, actor: User) -> list[ChatInboxItem]:
             ChatInboxItem(
                 user_id=person.id,
                 conversation_id=conversation.id if conversation is not None else None,
+                channel_id=conversation.fairlead_channel_id if conversation is not None else None,
                 display_name=person.display_name,
                 username=person.username,
                 unread=unread_by_conversation.get(conversation.id, 0) if conversation is not None else 0,

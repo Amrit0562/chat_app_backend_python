@@ -392,6 +392,9 @@ def _panel_message(conversation: Conversation, message: Message) -> dict:
         body["url"] = stored.url
         body["attachment"] = {"url": stored.url, "name": stored.name}
         body["metadata"] = {"name": stored.name, "size_bytes": stored.size_bytes}
+        file_id = stored.object_key.rsplit("/", 1)[-1]
+        if conversation.fairlead_channel_id and file_id:
+            body["file_reference"] = f"{conversation.fairlead_channel_id}/{file_id}"
     return body
 
 
