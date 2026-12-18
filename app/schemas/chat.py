@@ -25,6 +25,13 @@ class MessageFileOut(BaseModel):
         return as_utc_iso(value)
 
 
+class MessageReplyOut(BaseModel):
+    id: int
+    text: str
+    sender_name: str
+    type: str
+
+
 class MessageOut(BaseModel):
     id: int
     text: str
@@ -32,9 +39,20 @@ class MessageOut(BaseModel):
     sent_at: datetime
     sender_name: str
     files: list[MessageFileOut] = []
+    delivered_at: datetime | None = None
+    read_at: datetime | None = None
+    edited_at: datetime | None = None
+    forwarded: bool = False
+    reply_to: MessageReplyOut | None = None
 
     @field_serializer("sent_at")
     def serialize_sent_at(self, value: datetime) -> str:
+        return as_utc_iso(value)
+
+    @field_serializer("delivered_at", "read_at", "edited_at")
+    def serialize_receipts(self, value: datetime | None) -> str | None:
+        if value is None:
+            return None
         return as_utc_iso(value)
 
 
@@ -53,15 +71,37 @@ class MessagePage(BaseModel):
     has_more: bool
 
 
+def _clean_text(value: str) -> str:
+    cleaned = value.strip()
+    if not cleaned:
+        raise ValueError("Message cannot be empty")
+    if len(cleaned) > 4000:
+        raise ValueError("Message is too long")
+    return cleaned
+
+
 class SendMessageRequest(BaseModel):
+    text: str = Field(min_length=1, max_length=4000)
+    reply_to_id: int | None = Field(default=None, ge=1)
+
+    @field_validator("text")
+    @classmethod
+    def not_blank(cls, value: str) -> str:
+        return _clean_text(value)
+
+
+class EditMessageRequest(BaseModel):
     text: str = Field(min_length=1, max_length=4000)
 
     @field_validator("text")
     @classmethod
     def not_blank(cls, value: str) -> str:
-        cleaned = value.strip()
-        if not cleaned:
-            raise ValueError("Message cannot be empty")
-        if len(cleaned) > 4000:
-            raise ValueError("Message is too long")
-        return cleaned
+        return _clean_text(value)
+
+
+class ForwardMessageRequest(BaseModel):
+    user_ids: list[int] = Field(min_length=1, max_length=20)
+
+
+class ForwardMessageOut(BaseModel):
+    forwarded: int

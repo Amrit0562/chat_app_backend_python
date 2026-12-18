@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from fastapi import HTTPException, status
-from sqlalchemy import and_, func, select
+from sqlalchemy import and_, func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
@@ -12,7 +12,7 @@ from app.core.config import settings
 from app.core.roles import UserRole
 from app.models.chat import Conversation, ConversationMember, Message, MessageFile
 from app.models.user import User
-from app.schemas.chat import ConversationOut, MessageFileOut, MessageOut, MessagePage
+from app.schemas.chat import ConversationOut, MessageFileOut, MessageOut, MessagePage, MessageReplyOut
 from app.schemas.user import ChatInboxItem
 from app.services import spaces
 
@@ -81,8 +81,24 @@ def to_file(stored: MessageFile) -> MessageFileOut:
     )
 
 
+def live_file(message: Message) -> MessageFile | None:
+    return next((stored for stored in message.files if stored.deleted_at is None), None)
+
+
+def message_kind(message: Message) -> str:
+    stored = live_file(message)
+    return stored.type if stored is not None else "text"
+
+
+def quoted_text(message: Message) -> str:
+    if message.deleted_at is not None:
+        return "This message was deleted"
+    return _preview_text(message) or "Message"
+
+
 def to_message(message: Message, actor: User) -> MessageOut:
     files = [to_file(stored) for stored in message.files if stored.deleted_at is None]
+    quoted = message.reply_to
     return MessageOut(
         id=message.id,
         text=message.text,
@@ -90,6 +106,20 @@ def to_message(message: Message, actor: User) -> MessageOut:
         sent_at=message.created_at,
         sender_name=_sender_name(message, actor),
         files=files,
+        delivered_at=message.delivered_at or message.read_at,
+        read_at=message.read_at,
+        edited_at=message.edited_at,
+        forwarded=bool(message.forwarded),
+        reply_to=(
+            MessageReplyOut(
+                id=quoted.id,
+                text=quoted_text(quoted),
+                sender_name=_sender_name(quoted, actor),
+                type=message_kind(quoted),
+            )
+            if quoted is not None
+            else None
+        ),
     )
 
 
@@ -161,7 +191,12 @@ def _visible_messages():
 
 
 def _with_files(stmt):
-    return stmt.options(selectinload(Message.sender), selectinload(Message.files))
+    return stmt.options(
+        selectinload(Message.sender),
+        selectinload(Message.files),
+        selectinload(Message.reply_to).selectinload(Message.sender),
+        selectinload(Message.reply_to).selectinload(Message.files),
+    )
 
 
 def _latest_message(db: Session, conversation_id: int) -> Message | None:
@@ -221,6 +256,31 @@ def _read_cursor(conversation: Conversation, actor_id: int) -> ConversationMembe
     return next((member for member in conversation.members if member.user_id == actor_id), None)
 
 
+def stamp_receipts(
+    db: Session,
+    conversation: Conversation,
+    *,
+    by_user: bool,
+    through_id: int,
+    read: bool,
+) -> int:
+    """Stamp delivery, and reading when `read` is set, on messages from the other side of the thread.
+
+    The user reads what the platform sent. Any sub admin reads what the user sent.
+    """
+    now = _utcnow()
+    from_other_side = (
+        Message.sender_id != conversation.user_id if by_user else Message.sender_id == conversation.user_id
+    )
+    scope = (Message.conversation_id == conversation.id, Message.id <= through_id, from_other_side)
+    changed = db.execute(
+        update(Message).where(*scope, Message.delivered_at.is_(None)).values(delivered_at=now)
+    ).rowcount
+    if read:
+        changed += db.execute(update(Message).where(*scope, Message.read_at.is_(None)).values(read_at=now)).rowcount
+    return changed
+
+
 def _mark_read_through(db: Session, conversation: Conversation, actor_id: int, message_id: int | None) -> None:
     if message_id is None:
         return
@@ -236,10 +296,13 @@ def _mark_read_through(db: Session, conversation: Conversation, actor_id: int, m
         )
         conversation.members.append(member)
         db.add(member)
-        return
-    if (member.last_read_message_id or 0) < message_id:
+    elif (member.last_read_message_id or 0) < message_id:
         member.last_read_message_id = message_id
         member.last_read_at = now
+    else:
+        return
+    db.flush()
+    stamp_receipts(db, conversation, by_user=actor_id == conversation.user_id, through_id=message_id, read=True)
 
 
 def ensure_user_thread(db: Session, user: User) -> Conversation:
@@ -286,6 +349,11 @@ def _preview_text(message: Message) -> str:
     return label
 
 
+def _inbox_preview(message: Message, actor: User) -> str:
+    text = _preview_text(message)
+    return f"You: {text}" if message.sender_id == actor.id else text
+
+
 def list_inbox(db: Session, actor: User) -> list[ChatInboxItem]:
     """Every user, with the latest message preview and how many are still unread."""
     people = list(
@@ -316,7 +384,7 @@ def list_inbox(db: Session, actor: User) -> list[ChatInboxItem]:
                 display_name=person.display_name,
                 username=person.username,
                 unread=unread_by_conversation.get(conversation.id, 0) if conversation is not None else 0,
-                preview=_preview_text(latest) if latest is not None else None,
+                preview=_inbox_preview(latest, actor) if latest is not None else None,
                 latest_message_id=latest.id if latest is not None else None,
                 revision=f"{latest.id}:{latest.fairlead_id or ''}" if latest is not None else "0",
                 sent_at=latest.created_at if latest is not None else None,
@@ -395,7 +463,11 @@ def list_messages(
     before: int | None,
     limit: int,
 ) -> MessagePage:
-    _require_visible(db, actor, conversation_id)
+    conversation = _require_visible(db, actor, conversation_id)
+    if actor.id == conversation.user_id:
+        latest_id = db.scalar(select(func.max(Message.id)).where(Message.conversation_id == conversation.id))
+        if latest_id is not None and stamp_receipts(db, conversation, by_user=True, through_id=latest_id, read=False):
+            db.commit()
     stmt = (
         _with_files(select(Message).where(Message.conversation_id == conversation_id, _visible_messages()))
         .order_by(Message.id.desc())
@@ -410,13 +482,35 @@ def list_messages(
     return MessagePage(messages=[to_message(message, actor) for message in page], has_more=has_more)
 
 
-def send_message(db: Session, actor: User, conversation_id: int, text: str) -> MessageOut:
+def _reply_target(db: Session, conversation: Conversation, message_id: int | None) -> int | None:
+    if message_id is None:
+        return None
+    found = db.scalar(
+        select(Message.id).where(
+            Message.id == message_id,
+            Message.conversation_id == conversation.id,
+            _visible_messages(),
+        )
+    )
+    if found is None:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="The message being replied to is not in this chat.")
+    return found
+
+
+def send_message(
+    db: Session,
+    actor: User,
+    conversation_id: int,
+    text: str,
+    reply_to_id: int | None = None,
+) -> MessageOut:
     conversation = _require_visible(db, actor, conversation_id)
     now = _utcnow()
     message = Message(
         conversation_id=conversation.id,
         sender_id=actor.id,
         text=text,
+        reply_to_id=_reply_target(db, conversation, reply_to_id),
         created_at=now,
     )
     conversation.updated_at = now
@@ -424,11 +518,13 @@ def send_message(db: Session, actor: User, conversation_id: int, text: str) -> M
     db.flush()
     _mark_read_through(db, conversation, actor.id, message.id)
     db.commit()
-    db.refresh(message)
-    message.sender = actor
-    message.files = []
+    message = _reload(db, message.id)
     _publish(db, message)
     return to_message(message, actor)
+
+
+def _reload(db: Session, message_id: int) -> Message:
+    return db.scalar(_with_files(select(Message).where(Message.id == message_id)).execution_options(populate_existing=True))
 
 
 def _file_kind(content_type: str) -> str:
@@ -543,6 +639,9 @@ def delete_message(db: Session, actor: User, conversation_id: int, message_id: i
         if stored.deleted_at is None:
             stored.deleted_at = now
     db.commit()
+    from app.services.fairlead import remove_from_panel
+
+    remove_from_panel(conversation, message)
 
 
 def read_file(db: Session, actor: User, conversation_id: int, file_id: int) -> tuple[bytes, MessageFile]:
@@ -580,4 +679,87 @@ def mark_read(db: Session, actor: User, conversation_id: int) -> ConversationOut
         actor,
         _latest_message(db, conversation.id),
         _unread_by_conversation(db, actor.id, [conversation.id]).get(conversation.id, 0),
+    )
+
+
+def panel_message(db: Session, actor: User, reference: str) -> tuple[Conversation, Message]:
+    """Find a message by the id the chat panel shows: a Fairlead id, or `native-{id}`."""
+    query = select(Message).options(selectinload(Message.files))
+    local = reference.removeprefix("native-")
+    if reference.startswith("native-") and local.isdigit():
+        message = db.scalar(query.where(Message.id == int(local)))
+    else:
+        message = db.scalar(query.where(Message.fairlead_id == reference))
+    if message is None or message.deleted_at is not None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Message not found")
+    return _require_visible(db, actor, message.conversation_id), message
+
+
+def edit_panel_message(db: Session, actor: User, reference: str, text: str) -> None:
+    _conversation, message = panel_message(db, actor, reference)
+    if message.sender_id != actor.id:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="You can only edit your own messages.")
+    if live_file(message) is not None:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Only a text message can be edited.")
+    if message.text != text:
+        message.text = text
+        message.edited_at = _utcnow()
+        db.commit()
+
+
+def delete_panel_message(db: Session, actor: User, reference: str) -> None:
+    conversation, message = panel_message(db, actor, reference)
+    delete_message(db, actor, conversation.id, message.id)
+
+
+def forward_panel_message(db: Session, actor: User, reference: str, user_ids: list[int]) -> int:
+    _conversation, source = panel_message(db, actor, reference)
+    stored = live_file(source)
+    if stored is None and not (source.text or "").strip():
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="This message cannot be forwarded.")
+    targets = list(
+        db.scalars(
+            select(User)
+            .where(User.id.in_(set(user_ids)), User.role == UserRole.USER.value, User.is_active.is_(True))
+            .order_by(User.id)
+        ).all()
+    )
+    if not targets:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Choose who to forward this message to.")
+    for target in targets:
+        thread = ensure_user_thread(db, target)
+        now = _utcnow()
+        message = Message(
+            conversation_id=thread.id,
+            sender_id=actor.id,
+            text=source.text or "",
+            forwarded=True,
+            created_at=now,
+        )
+        thread.updated_at = now
+        db.add(message)
+        db.flush()
+        if stored is not None:
+            db.add(_copied_file(message, thread.id, stored, now))
+        _mark_read_through(db, thread, actor.id, message.id)
+        db.commit()
+        _publish(db, _reload(db, message.id))
+    return len(targets)
+
+
+def _copied_file(message: Message, conversation_id: int, stored: MessageFile, now: datetime) -> MessageFile:
+    key, url = stored.object_key, stored.url
+    if spaces.configured():
+        key = spaces.storage_key(f"messages/{conversation_id}/{uuid.uuid4()}")
+        spaces.copy_object(stored.object_key, key, stored.content_type)
+        url = spaces.public_url(key)
+    return MessageFile(
+        message_id=message.id,
+        type=stored.type,
+        name=stored.name,
+        content_type=stored.content_type,
+        size_bytes=stored.size_bytes,
+        object_key=key,
+        url=url,
+        created_at=now,
     )

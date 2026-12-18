@@ -1,6 +1,6 @@
 import logging
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Path, Query, status
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
@@ -27,8 +27,15 @@ from app.schemas import (
     RoleUpdateRequest,
     UserPublic,
 )
+from app.schemas.chat import EditMessageRequest, ForwardMessageOut, ForwardMessageRequest
 from app.services.accounts import add_user
-from app.services.chats import ensure_user_thread, list_inbox
+from app.services.chats import (
+    delete_panel_message,
+    edit_panel_message,
+    ensure_user_thread,
+    forward_panel_message,
+    list_inbox,
+)
 from app.services.fairlead import FairleadError, sync_support_channel, widget_settings
 
 logger = logging.getLogger("uvicorn.error")
@@ -172,3 +179,52 @@ def chat_widget(
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Fairlead is not configured.")
     db.commit()
     return ChatWidgetOut(channel_id=channel_id, **embed)
+
+
+def _require_sub_admin(actor: User) -> None:
+    if actor.role != UserRole.SUB_ADMIN.value:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only a sub admin can change chat messages")
+
+
+@router.patch(
+    "/chat-messages/{reference}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    summary="Edit a text message from the chat panel",
+)
+def edit_chat_message(
+    body: EditMessageRequest,
+    reference: str = Path(min_length=1, max_length=64),
+    actor: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+) -> None:
+    _require_sub_admin(actor)
+    edit_panel_message(db, actor, reference, body.text)
+
+
+@router.delete(
+    "/chat-messages/{reference}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    summary="Delete a message for everyone from the chat panel",
+)
+def delete_chat_message(
+    reference: str = Path(min_length=1, max_length=64),
+    actor: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+) -> None:
+    _require_sub_admin(actor)
+    delete_panel_message(db, actor, reference)
+
+
+@router.post(
+    "/chat-messages/{reference}/forward",
+    response_model=ForwardMessageOut,
+    summary="Forward a message, including photos, videos, and files, to other users",
+)
+def forward_chat_message(
+    body: ForwardMessageRequest,
+    reference: str = Path(min_length=1, max_length=64),
+    actor: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+) -> ForwardMessageOut:
+    _require_sub_admin(actor)
+    return ForwardMessageOut(forwarded=forward_panel_message(db, actor, reference, body.user_ids))

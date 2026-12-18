@@ -56,6 +56,17 @@ def put_object(key: str, content: bytes, content_type: str) -> None:
     )
 
 
+def copy_object(source_key: str, key: str, content_type: str) -> None:
+    _client().copy_object(
+        Bucket=settings.do_spaces_bucket,
+        Key=key,
+        CopySource={"Bucket": settings.do_spaces_bucket, "Key": source_key},
+        ContentType=content_type,
+        MetadataDirective="REPLACE",
+        ACL="public-read",
+    )
+
+
 def put_bytes(channel: str, file_id: str, content: bytes, content_type: str) -> None:
     put_object(object_key(channel, file_id), content, content_type)
 

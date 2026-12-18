@@ -66,7 +66,7 @@ def post_message(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> MessageOut:
-    return send_message(db, user, conversation_id, body.text)
+    return send_message(db, user, conversation_id, body.text, body.reply_to_id)
 
 
 @router.post(

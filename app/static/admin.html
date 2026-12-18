@@ -167,32 +167,51 @@
     .chat-list input { margin-bottom: 8px; }
     .chat-user {
       display: flex;
-      align-items: flex-start;
-      gap: 8px;
+      align-items: center;
+      gap: 10px;
       width: 100%;
       text-align: left;
       border: 0;
       border-radius: 8px;
       background: transparent;
       padding: 10px 12px;
+      cursor: pointer;
+    }
+    .chat-user:hover { background: #f3f6f9; }
+    .chat-avatar {
+      display: grid;
+      flex: none;
+      place-items: center;
+      width: 40px;
+      height: 40px;
+      border-radius: 999px;
+      background: #d1e7e4;
+      color: #0f766e;
+      font-weight: 700;
     }
     .chat-copy { min-width: 0; flex: 1; }
-    .chat-user strong, .chat-user .preview { display: block; }
+    .chat-line { display: flex; align-items: baseline; gap: 8px; }
+    .chat-line strong { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .chat-time { flex: none; color: var(--muted); font-size: 12px; }
+    .chat-user.unread .chat-time { color: #0f766e; font-weight: 600; }
     .chat-user .preview {
+      flex: 1;
+      min-width: 0;
       color: var(--muted);
       font-size: 13px;
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
     }
-    .chat-user.unread strong { font-weight: 700; }
+    .chat-user.unread strong, .chat-user.unread .preview { color: var(--ink); font-weight: 600; }
     .chat-user.active { background: #e8f1ff; }
     .chat-badge {
+      flex: none;
       min-width: 1.25rem;
       height: 1.25rem;
       padding: 0 6px;
       border-radius: 999px;
-      background: var(--fl-mine);
+      background: #0f766e;
       color: white;
       font-size: 12px;
       line-height: 1.25rem;
@@ -331,6 +350,7 @@
     let shownLatestId = null;
     let shownRevision = null;
     let chatListSignature = "";
+    const widgetVersion = Date.now();
 
     function storeSession(value) {
       token = value;
@@ -625,38 +645,54 @@
       return name.charAt(0).toLocaleUpperCase() + name.slice(1);
     }
 
+    function listTime(value) {
+      if (!value) return "";
+      const date = new Date(value);
+      if (Number.isNaN(date.getTime())) return "";
+      const startOf = (day) => new Date(day.getFullYear(), day.getMonth(), day.getDate()).getTime();
+      const days = Math.round((startOf(new Date()) - startOf(date)) / 86400000);
+      if (days === 0) return date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
+      if (days === 1) return "Yesterday";
+      if (days > 1 && days < 7) return date.toLocaleDateString([], { weekday: "long" });
+      return date.toLocaleDateString();
+    }
+
     function renderChatUsers() {
       const query = document.getElementById("chat-search").value.trim().toLowerCase();
       const list = document.getElementById("chat-users");
       const visible = inbox.filter((item) => {
         if (!query) return true;
-        return [item.display_name, item.username].join(" ").toLowerCase().includes(query);
+        return [item.display_name, item.username, item.preview || ""].join(" ").toLowerCase().includes(query);
       });
       const signature = visible.map((item) => [
         item.user_id,
         shownName(item.display_name),
         item.preview || "",
         item.unread || 0,
+        listTime(item.sent_at),
         item.user_id === selectedChatUserId ? 1 : 0,
       ].join(":")).join("|");
       if (signature === chatListSignature) return;
       chatListSignature = signature;
       list.replaceChildren();
       if (!visible.length) {
-        list.append(el("p", "sub", "No users yet."));
+        list.append(el("p", "sub", query ? "No chats match your search." : "No users yet."));
         return;
       }
       for (const item of visible) {
         const active = item.user_id === selectedChatUserId;
-        const button = el("button", "chat-user" + (active ? " active" : "") + (item.unread ? " unread" : ""), "");
+        const unread = item.unread && !active;
+        const button = el("button", "chat-user" + (active ? " active" : "") + (unread ? " unread" : ""), "");
         button.type = "button";
+        const name = shownName(item.display_name);
         const copy = el("div", "chat-copy");
-        copy.append(
-          el("strong", null, shownName(item.display_name)),
-          el("span", "preview", item.preview || "No messages yet"),
-        );
-        button.append(copy);
-        if (item.unread && !active) button.append(el("span", "chat-badge", String(item.unread)));
+        const top = el("div", "chat-line");
+        top.append(el("strong", null, name), el("span", "chat-time", listTime(item.sent_at)));
+        const bottom = el("div", "chat-line");
+        bottom.append(el("span", "preview", item.preview || "No messages yet"));
+        if (unread) bottom.append(el("span", "chat-badge", String(item.unread)));
+        copy.append(top, bottom);
+        button.append(el("span", "chat-avatar", name.charAt(0)), copy);
         button.addEventListener("click", () => {
           shownLatestId = item.latest_message_id;
           shownRevision = item.revision;
@@ -664,6 +700,32 @@
         });
         list.append(button);
       }
+    }
+
+    function chatHost() {
+      const messagePath = (message) => "/api/admin/chat-messages/" + encodeURIComponent(String(message.id));
+      const done = async (result) => {
+        if (result.status === 401) {
+          signOut();
+          showLogin("Your session expired. Sign in again.");
+        }
+        if (!result.ok) throw new Error(errorMessage(result.data));
+        refreshInbox();
+        return result.data;
+      };
+      return {
+        contacts: () => inbox.map((item) => ({
+          id: String(item.user_id),
+          name: shownName(item.display_name),
+          current: item.user_id === selectedChatUserId,
+        })),
+        forward: async (message, ids) => {
+          const body = await done(await api("POST", messagePath(message) + "/forward", { user_ids: ids.map(Number) }));
+          return body.forwarded;
+        },
+        edit: async (message, text) => done(await api("PATCH", messagePath(message), { text })),
+        remove: async (message) => done(await api("DELETE", messagePath(message))),
+      };
     }
 
     async function openChat(user, quiet) {
@@ -686,8 +748,7 @@
       const config = result.data;
       slot.replaceChildren();
       const script = document.createElement("script");
-      const version = "v=" + Date.now();
-      script.src = config.script_url + (config.script_url.includes("?") ? "&" : "?") + version;
+      script.src = config.script_url + (config.script_url.includes("?") ? "&" : "?") + "v=" + widgetVersion;
       script.dataset.channel = config.channel_id;
       script.dataset.api = config.api_url;
       script.dataset.tokenUrl = config.token_url;
@@ -696,21 +757,7 @@
       script.dataset.port = String(config.port);
       script.dataset.scheme = config.scheme;
       script.dataset.theme = "light";
-      script.fairleadContacts = () => inbox
-        .filter((item) => item.user_id !== selectedChatUserId)
-        .map((item) => ({
-          id: String(item.user_id),
-          name: shownName(item.display_name),
-          channelId: item.channel_id || "",
-        }));
-      script.fairleadEnsureChannel = async (contact) => {
-        if (contact.channelId) return contact.channelId;
-        const ready = await api("GET", "/api/admin/chat-widget?user_id=" + contact.id);
-        if (!ready.ok) throw new Error(errorMessage(ready.data));
-        const person = inbox.find((item) => String(item.user_id) === String(contact.id));
-        if (person) person.channel_id = ready.data.channel_id;
-        return ready.data.channel_id;
-      };
+      script.fairleadHost = chatHost();
       script.addEventListener("load", () => {
         if (window.FairleadWidget && script.dataset.fairleadMounted !== "true") {
           window.FairleadWidget.mountWidget(script);

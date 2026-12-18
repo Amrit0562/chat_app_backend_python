@@ -11,7 +11,7 @@ from urllib.parse import quote
 
 import httpx
 from fastapi import HTTPException, status
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
@@ -295,11 +295,21 @@ def _conversation_for_channel(db: Session, channel_id: str) -> Conversation | No
 
 
 def _conversation_history(db: Session, conversation: Conversation, *, direction: str, cursor: str | None, limit: int) -> dict:
+    from app.services.chats import stamp_receipts
+
+    latest_id = db.scalar(select(func.max(Message.id)).where(Message.conversation_id == conversation.id))
+    if latest_id is not None and stamp_receipts(db, conversation, by_user=False, through_id=latest_id, read=False):
+        db.commit()
     cursor_id = _native_cursor(db, cursor)
     query = (
         select(Message)
         .where(Message.conversation_id == conversation.id, Message.deleted_at.is_(None))
-        .options(selectinload(Message.sender), selectinload(Message.files))
+        .options(
+            selectinload(Message.sender),
+            selectinload(Message.files),
+            selectinload(Message.reply_to).selectinload(Message.sender),
+            selectinload(Message.reply_to).selectinload(Message.files),
+        )
     )
     if direction == "after":
         if cursor_id is not None:
@@ -336,16 +346,44 @@ def _iso(value: datetime | None) -> str | None:
 
 
 def _read_time(conversation: Conversation, message: Message) -> datetime | None:
-    """When someone other than the sender opened the thread through this message."""
+    """When the other side opened the thread through this message.
+
+    Messages stamped since `read_at` was added carry their own time. Older ones fall
+    back to the reader's cursor, which only counts the user for the platform's
+    messages and only sub admins for the user's.
+    """
+    if message.read_at is not None:
+        return message.read_at
+    by_user = message.sender_id == conversation.user_id
     opened: datetime | None = None
     for member in conversation.members:
-        if member.user_id == message.sender_id or member.last_read_at is None:
+        if member.last_read_at is None or (member.last_read_message_id or 0) < message.id:
             continue
-        if (member.last_read_message_id or 0) < message.id:
+        if (member.user_id == conversation.user_id) == by_user:
             continue
         if opened is None or member.last_read_at < opened:
             opened = member.last_read_at
     return opened
+
+
+def _panel_id(message: Message) -> str:
+    return message.fairlead_id or f"native-{message.id}"
+
+
+def _panel_reply(message: Message | None) -> dict | None:
+    if message is None:
+        return None
+    from app.services.chats import message_kind, quoted_text
+
+    return {
+        "id": _panel_id(message),
+        "type": message_kind(message),
+        "text": quoted_text(message),
+        "sender": {
+            "id": str(message.sender_id),
+            "display_name": message.sender.display_name if message.sender is not None else "User",
+        },
+    }
 
 
 def _mark_support_read(db: Session, user_id: str, fairlead_message_id: str) -> None:
@@ -370,10 +408,10 @@ def _mark_support_read(db: Session, user_id: str, fairlead_message_id: str) -> N
 
 def _panel_message(conversation: Conversation, message: Message) -> dict:
     sender = message.sender
-    sent_at = _iso(message.created_at)
-    read_at = _iso(_read_time(conversation, message))
+    read_at = _read_time(conversation, message)
     body = {
-        "id": message.fairlead_id or f"native-{message.id}",
+        "id": _panel_id(message),
+        "client_message_id": f"native-{message.id}",
         "channel_id": conversation.fairlead_channel_id,
         "type": "text",
         "text": message.text or None,
@@ -381,9 +419,12 @@ def _panel_message(conversation: Conversation, message: Message) -> dict:
             "id": str(message.sender_id),
             "display_name": sender.display_name if sender is not None else "User",
         },
-        "created_at": sent_at,
-        "delivered_at": sent_at,
-        "read_at": read_at,
+        "created_at": _iso(message.created_at),
+        "delivered_at": _iso(message.delivered_at or read_at),
+        "read_at": _iso(read_at),
+        "edited_at": _iso(message.edited_at),
+        "forwarded": bool(message.forwarded),
+        "reply_to": _panel_reply(message.reply_to),
     }
     stored = next((item for item in message.files if item.deleted_at is None), None)
     if stored is not None:
@@ -424,19 +465,36 @@ def mirror_to_panel(db: Session, message: Message) -> None:
         text = (message.text or "").strip()
         if not text:
             return
-        _server_json(
-            "POST",
-            f"/api/v1/server/channels/{quote(channel_id)}/messages",
-            {
-                "user_id": str(conversation.user_id),
-                "type": "text",
-                "text": text,
-                "client_message_id": f"native-{message.id}",
-            },
-        )
+        payload = {
+            "user_id": str(message.sender_id),
+            "type": "text",
+            "text": text,
+            "client_message_id": f"native-{message.id}",
+        }
+        metadata = {}
+        if message.forwarded:
+            metadata["forwarded"] = True
+        if message.reply_to is not None:
+            metadata["reply_to"] = _panel_id(message.reply_to)
+        if metadata:
+            payload["metadata"] = metadata
+        _server_json("POST", f"/api/v1/server/channels/{quote(channel_id)}/messages", payload)
     except Exception:
         db.rollback()
         logger.warning("Could not show message %s in the Fairlead panel.", message.id)
+
+
+def remove_from_panel(conversation: Conversation, message: Message) -> None:
+    """Take a deleted message out of every open chat panel."""
+    if not fairlead_configured() or not message.fairlead_id or not conversation.fairlead_channel_id:
+        return
+    try:
+        _server_json(
+            "DELETE",
+            f"/api/v1/server/channels/{quote(conversation.fairlead_channel_id)}/messages/{quote(message.fairlead_id)}",
+        )
+    except FairleadError:
+        logger.warning("Could not remove message %s from the Fairlead panel.", message.id)
 
 
 def _copy_panel_message(db: Session, data: dict) -> None:
@@ -461,6 +519,8 @@ def _copy_panel_message(db: Session, data: dict) -> None:
     sender = _panel_sender(db, message.get("sender"), conversation)
     if sender is None:
         return
+    metadata = message.get("metadata") if isinstance(message.get("metadata"), dict) else {}
+    reply_to_id = _local_message_id(db, conversation, metadata.get("reply_to"))
     uploaded = _uploaded_message(db, conversation, message.get("file_reference"))
     if uploaded is not None:
         if uploaded.fairlead_id is None:
@@ -468,6 +528,8 @@ def _copy_panel_message(db: Session, data: dict) -> None:
         if isinstance(message.get("text"), str) and message["text"]:
             uploaded.text = message["text"]
         uploaded.sender_id = sender.id
+        if uploaded.reply_to_id is None:
+            uploaded.reply_to_id = reply_to_id
         conversation.updated_at = uploaded.created_at
         return
     text = message.get("text") if isinstance(message.get("text"), str) else ""
@@ -476,12 +538,25 @@ def _copy_panel_message(db: Session, data: dict) -> None:
         sender_id=sender.id,
         text=text,
         fairlead_id=message["id"],
+        reply_to_id=reply_to_id,
+        forwarded=metadata.get("forwarded") is True,
         created_at=_message_time(message.get("created_at")),
     )
     conversation.updated_at = row.created_at
     db.add(row)
     db.flush()
     _copy_panel_file(db, row, message.get("file_reference"), message.get("type"))
+
+
+def _local_message_id(db: Session, conversation: Conversation, reference: object) -> int | None:
+    if not isinstance(reference, str) or not reference:
+        return None
+    local = reference.removeprefix("native-")
+    if reference.startswith("native-") and local.isdigit():
+        condition = Message.id == int(local)
+    else:
+        condition = Message.fairlead_id == reference
+    return db.scalar(select(Message.id).where(condition, Message.conversation_id == conversation.id))
 
 
 def _panel_sender(db: Session, sender: object, conversation: Conversation) -> User | None:
