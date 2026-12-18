@@ -15,6 +15,7 @@ from app.db.database import (
     SessionLocal,
     engine,
     ensure_message_delete_column,
+    ensure_read_timestamp_column,
     ensure_support_assignment_columns,
     rebuild_legacy_direct_chats,
     rename_messaging_tables,
@@ -31,6 +32,7 @@ async def lifespan(_app: FastAPI):
     Base.metadata.create_all(bind=engine)
     rebuild_legacy_direct_chats()
     ensure_message_delete_column()
+    ensure_read_timestamp_column()
     ensure_support_assignment_columns()
     db = SessionLocal()
     try:

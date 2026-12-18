@@ -156,7 +156,14 @@
       border-radius: 16px;
       box-shadow: 0 10px 30px rgba(20, 30, 50, 0.06);
     }
-    .chat-list { padding: 12px; }
+    .chat-list {
+      display: flex;
+      flex-direction: column;
+      max-height: min(70vh, 640px);
+      padding: 12px;
+      overflow: hidden;
+    }
+    #chat-users { overflow-y: auto; }
     .chat-list input { margin-bottom: 8px; }
     .chat-user {
       display: flex;
@@ -185,7 +192,7 @@
       height: 1.25rem;
       padding: 0 6px;
       border-radius: 999px;
-      background: var(--accent);
+      background: var(--fl-mine);
       color: white;
       font-size: 12px;
       line-height: 1.25rem;
@@ -320,10 +327,10 @@
     let inbox = [];
     let inboxSeen = new Map();
     let inboxTimer = null;
-    let chatReload = false;
     let chatTicket = 0;
     let shownLatestId = null;
     let shownRevision = null;
+    let chatListSignature = "";
 
     function storeSession(value) {
       token = value;
@@ -339,6 +346,7 @@
       inboxSeen = new Map();
       shownLatestId = null;
       shownRevision = null;
+      chatListSignature = "";
       stopInbox();
       localStorage.removeItem("admin_token");
       document.cookie = "chat_session=; Path=/; Max-Age=0; SameSite=Lax";
@@ -599,24 +607,22 @@
       inbox = next;
       renderChatUsers();
       const open = next.find((item) => item.user_id === selectedChatUserId);
-      if (!open || !open.revision || open.revision === shownRevision || chatReload) return;
-      chatReload = true;
-      try {
-        await openChat(chatPerson(open), true);
-        if (selectedChatUserId === open.user_id) {
-          shownLatestId = open.latest_message_id;
-          shownRevision = open.revision;
-          await markChatRead(open.conversation_id);
-        }
-      } finally {
-        chatReload = false;
-      }
+      if (!open || !open.revision || open.revision === shownRevision) return;
+      shownLatestId = open.latest_message_id;
+      shownRevision = open.revision;
+      await markChatRead(open.conversation_id);
     }
 
     function startInbox() {
       stopInbox();
       refreshInbox();
       inboxTimer = setInterval(refreshInbox, 2000);
+    }
+
+    function shownName(value) {
+      const name = String(value || "").trim();
+      if (!name) return "User";
+      return name.charAt(0).toLocaleUpperCase() + name.slice(1);
     }
 
     function renderChatUsers() {
@@ -626,6 +632,15 @@
         if (!query) return true;
         return [item.display_name, item.username].join(" ").toLowerCase().includes(query);
       });
+      const signature = visible.map((item) => [
+        item.user_id,
+        shownName(item.display_name),
+        item.preview || "",
+        item.unread || 0,
+        item.user_id === selectedChatUserId ? 1 : 0,
+      ].join(":")).join("|");
+      if (signature === chatListSignature) return;
+      chatListSignature = signature;
       list.replaceChildren();
       if (!visible.length) {
         list.append(el("p", "sub", "No users yet."));
@@ -637,8 +652,7 @@
         button.type = "button";
         const copy = el("div", "chat-copy");
         copy.append(
-          el("strong", null, item.display_name),
-          el("span", "sub", "@" + item.username),
+          el("strong", null, shownName(item.display_name)),
           el("span", "preview", item.preview || "No messages yet"),
         );
         button.append(copy);
@@ -657,7 +671,7 @@
       selectedChatUserId = user.id;
       renderChatUsers();
       const slot = document.getElementById("chat-slot");
-      if (!quiet) slot.replaceChildren(el("p", "lede", "Opening chat with " + user.display_name + "…"));
+      if (!quiet) slot.replaceChildren(el("p", "lede", "Opening chat with " + shownName(user.display_name) + "…"));
       const result = await api("GET", "/api/admin/chat-widget?user_id=" + user.id);
       if (ticket !== chatTicket) return;
       if (result.status === 401) {

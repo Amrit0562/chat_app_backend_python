@@ -224,19 +224,22 @@ def _read_cursor(conversation: Conversation, actor_id: int) -> ConversationMembe
 def _mark_read_through(db: Session, conversation: Conversation, actor_id: int, message_id: int | None) -> None:
     if message_id is None:
         return
+    now = _utcnow()
     member = _read_cursor(conversation, actor_id)
     if member is None:
         member = ConversationMember(
             conversation_id=conversation.id,
             user_id=actor_id,
             last_read_message_id=message_id,
-            joined_at=_utcnow(),
+            last_read_at=now,
+            joined_at=now,
         )
         conversation.members.append(member)
         db.add(member)
         return
     if (member.last_read_message_id or 0) < message_id:
         member.last_read_message_id = message_id
+        member.last_read_at = now
 
 
 def ensure_user_thread(db: Session, user: User) -> Conversation:
@@ -465,6 +468,8 @@ def send_file(
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="That file is too large to store.")
     safe_name = _safe_filename(filename)
     media_type = content_type or mimetypes.guess_type(safe_name or "")[0] or "application/octet-stream"
+    if _file_kind(media_type) in {"video", "file"} and len(content) > settings.chat_attachment_max_bytes:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Files and videos must be 10 MB or smaller.")
     caption = text.strip()
     if len(caption) > 4000:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Message is too long")

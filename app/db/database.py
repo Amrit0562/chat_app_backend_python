@@ -112,6 +112,20 @@ def ensure_support_assignment_columns() -> None:
                 connection.execute(text("ALTER TABLE messages ADD COLUMN fairlead_id VARCHAR(64)"))
 
 
+def ensure_read_timestamp_column() -> None:
+    """Remember when a member last opened the thread, so a sent message can become seen."""
+    from sqlalchemy import inspect, text
+
+    inspector = inspect(engine)
+    if not inspector.has_table("conversation_members"):
+        return
+    columns = {column["name"] for column in inspector.get_columns("conversation_members")}
+    if "last_read_at" in columns:
+        return
+    with engine.begin() as connection:
+        connection.execute(text("ALTER TABLE conversation_members ADD COLUMN last_read_at DATETIME"))
+
+
 def ensure_message_delete_column() -> None:
     """Add soft-delete to messages that were created before files were stored."""
     from sqlalchemy import inspect, text

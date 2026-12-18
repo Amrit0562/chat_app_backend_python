@@ -35,6 +35,7 @@ class Settings(BaseSettings):
     fairlead_ws_scheme: str = "https"
     fairlead_upload_ttl_minutes: int = 15
     fairlead_upload_max_bytes: int = 100 * 1024 * 1024
+    chat_attachment_max_bytes: int = 10 * 1024 * 1024
     do_spaces_access_key_id: str = ""
     do_spaces_secret_access_key: str = ""
     do_spaces_region: str = "blr1"

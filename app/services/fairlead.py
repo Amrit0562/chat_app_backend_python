@@ -216,6 +216,7 @@ def _update_read(db: Session, data: dict) -> None:
         db.add(member)
     if member.last_read_message_id is None or message_id > member.last_read_message_id:
         member.last_read_message_id = message_id
+    _mark_support_read(db, user_id, message_id)
 
 
 def _require_channel(db: Session, channel: object, detail: str) -> None:
@@ -276,7 +277,7 @@ def _conversation_for_channel(db: Session, channel_id: str) -> Conversation | No
     conversation = db.scalar(
         select(Conversation)
         .where(Conversation.fairlead_channel_id == channel_id)
-        .options(selectinload(Conversation.user))
+        .options(selectinload(Conversation.user), selectinload(Conversation.members))
     )
     if conversation is not None:
         return conversation
@@ -287,7 +288,9 @@ def _conversation_for_channel(db: Session, channel_id: str) -> Conversation | No
     if not user_key.isdigit():
         return None
     return db.scalar(
-        select(Conversation).where(Conversation.user_id == int(user_key)).options(selectinload(Conversation.user))
+        select(Conversation)
+        .where(Conversation.user_id == int(user_key))
+        .options(selectinload(Conversation.user), selectinload(Conversation.members))
     )
 
 
@@ -324,8 +327,51 @@ def _native_cursor(db: Session, cursor: str | None) -> int | None:
     return db.scalar(select(Message.id).where(Message.fairlead_id == cursor))
 
 
+def _iso(value: datetime | None) -> str | None:
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.isoformat().replace("+00:00", "Z")
+
+
+def _read_time(conversation: Conversation, message: Message) -> datetime | None:
+    """When someone other than the sender opened the thread through this message."""
+    opened: datetime | None = None
+    for member in conversation.members:
+        if member.user_id == message.sender_id or member.last_read_at is None:
+            continue
+        if (member.last_read_message_id or 0) < message.id:
+            continue
+        if opened is None or member.last_read_at < opened:
+            opened = member.last_read_at
+    return opened
+
+
+def _mark_support_read(db: Session, user_id: str, fairlead_message_id: str) -> None:
+    if not user_id.isdigit():
+        return
+    message = db.scalar(select(Message).where(Message.fairlead_id == fairlead_message_id))
+    if message is None and fairlead_message_id.startswith("native-") and fairlead_message_id.removeprefix("native-").isdigit():
+        message = db.get(Message, int(fairlead_message_id.removeprefix("native-")))
+    if message is None:
+        return
+    conversation = db.scalar(
+        select(Conversation)
+        .where(Conversation.id == message.conversation_id)
+        .options(selectinload(Conversation.members))
+    )
+    if conversation is None:
+        return
+    from app.services.chats import _mark_read_through
+
+    _mark_read_through(db, conversation, int(user_id), message.id)
+
+
 def _panel_message(conversation: Conversation, message: Message) -> dict:
     sender = message.sender
+    sent_at = _iso(message.created_at)
+    read_at = _iso(_read_time(conversation, message))
     body = {
         "id": message.fairlead_id or f"native-{message.id}",
         "channel_id": conversation.fairlead_channel_id,
@@ -335,7 +381,9 @@ def _panel_message(conversation: Conversation, message: Message) -> dict:
             "id": str(message.sender_id),
             "display_name": sender.display_name if sender is not None else "User",
         },
-        "created_at": message.created_at.isoformat().replace("+00:00", "Z"),
+        "created_at": sent_at,
+        "delivered_at": sent_at,
+        "read_at": read_at,
     }
     stored = next((item for item in message.files if item.deleted_at is None), None)
     if stored is not None:
@@ -522,6 +570,8 @@ def issue_upload(db: Session, body: dict) -> dict:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Media type must be image, audio, video, or file.")
     if isinstance(size, bool) or not isinstance(size, int) or size < 1 or size > settings.fairlead_upload_max_bytes:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Media needs a file size this app can store.")
+    if media_type in {"video", "file"} and size > settings.chat_attachment_max_bytes:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Files and videos must be 10 MB or smaller.")
     if name is not None and not isinstance(name, str):
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Media name must be a string.")
     file_id = str(uuid.uuid4())

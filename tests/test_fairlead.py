@@ -306,9 +306,29 @@ def test_widget_media_and_text_are_stored_on_the_user_thread(client, monkeypatch
         assert rows[1]["text"] == "I can see it"
         again = client.get(f"/api/conversations/{thread_id}/messages", headers={"Authorization": f"Bearer {user_token}"})
         assert len(again.json()["messages"]) == 2
+        opened = client.post(
+            f"/api/conversations/{thread_id}/read",
+            headers={"Authorization": f"Bearer {user_token}"},
+        )
+        assert opened.status_code == 200, opened.text
+        seen = _post(client, "/fairlead/history", {"channel_id": "mediachan", "direction": "before", "limit": 50})
+        photo = next(row for row in seen.json()["data"] if row["id"] == "msgphoto")
+        assert photo["delivered_at"]
+        assert photo["read_at"]
     finally:
         settings.do_spaces_access_key_id = ""
         settings.do_spaces_secret_access_key = ""
+
+
+def test_files_and_videos_over_10_mb_are_refused(client):
+    settings.fairlead_webhook_secret = SECRET
+    reserved = _post(
+        client,
+        "/fairlead/media",
+        {"channel_id": "chan1", "type": "video", "size_bytes": 10 * 1024 * 1024 + 1, "name": "clip.mp4"},
+    )
+    assert reserved.status_code == 422, reserved.text
+    assert "10 MB" in reserved.json()["detail"]
 
 
 def test_login_still_works_when_fairlead_is_not_configured(client):
