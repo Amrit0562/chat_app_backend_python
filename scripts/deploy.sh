@@ -22,6 +22,8 @@ fi
 echo "$GHCR_TOKEN" | "${docker_cmd[@]}" login ghcr.io -u "$GHCR_USER" --password-stdin
 export CHAT_IMAGE
 "${docker_cmd[@]}" compose pull
+echo "Applying the database schema from this release."
+"${docker_cmd[@]}" compose run --rm --no-deps -T api python -m app.db.upgrade
 "${docker_cmd[@]}" compose up -d --remove-orphans
 "${docker_cmd[@]}" logout ghcr.io
 

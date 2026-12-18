@@ -92,49 +92,37 @@ def rebuild_legacy_direct_chats() -> None:
     )
 
 
-def ensure_support_assignment_columns() -> None:
-    """Add the sub-admin assignment and the Fairlead channel id on databases created earlier."""
-    from sqlalchemy import inspect, text
+def add_missing_columns() -> None:
+    """Add columns that models in this release have and the live database does not.
+
+    create_all builds new tables. It leaves an existing table unchanged, so a
+    column committed with the models would never reach production.
+    """
+    from sqlalchemy import Column, inspect, text
+    from sqlalchemy.sql.ddl import CreateColumn
 
     inspector = inspect(engine)
     with engine.begin() as connection:
-        if inspector.has_table("users"):
-            columns = {column["name"] for column in inspector.get_columns("users")}
-            if "assigned_sub_admin_id" not in columns:
-                connection.execute(text("ALTER TABLE users ADD COLUMN assigned_sub_admin_id INTEGER"))
-        if inspector.has_table("conversations"):
-            columns = {column["name"] for column in inspector.get_columns("conversations")}
-            if "fairlead_channel_id" not in columns:
-                connection.execute(text("ALTER TABLE conversations ADD COLUMN fairlead_channel_id VARCHAR(64)"))
-        if inspector.has_table("messages"):
-            columns = {column["name"] for column in inspector.get_columns("messages")}
-            if "fairlead_id" not in columns:
-                connection.execute(text("ALTER TABLE messages ADD COLUMN fairlead_id VARCHAR(64)"))
+        for table in Base.metadata.sorted_tables:
+            if not inspector.has_table(table.name):
+                continue
+            present = {column["name"] for column in inspector.get_columns(table.name)}
+            for column in table.columns:
+                if column.name in present or column.primary_key:
+                    continue
+                definition = Column(
+                    column.name,
+                    column.type,
+                    nullable=column.nullable,
+                    server_default=column.server_default,
+                )
+                compiled = CreateColumn(definition).compile(dialect=connection.dialect)
+                connection.execute(text(f"ALTER TABLE {table.name} ADD COLUMN {compiled}"))
 
 
-def ensure_read_timestamp_column() -> None:
-    """Remember when a member last opened the thread, so a sent message can become seen."""
-    from sqlalchemy import inspect, text
-
-    inspector = inspect(engine)
-    if not inspector.has_table("conversation_members"):
-        return
-    columns = {column["name"] for column in inspector.get_columns("conversation_members")}
-    if "last_read_at" in columns:
-        return
-    with engine.begin() as connection:
-        connection.execute(text("ALTER TABLE conversation_members ADD COLUMN last_read_at DATETIME"))
-
-
-def ensure_message_delete_column() -> None:
-    """Add soft-delete to messages that were created before files were stored."""
-    from sqlalchemy import inspect, text
-
-    inspector = inspect(engine)
-    if not inspector.has_table("messages"):
-        return
-    columns = {column["name"] for column in inspector.get_columns("messages")}
-    if "deleted_at" in columns:
-        return
-    with engine.begin() as connection:
-        connection.execute(text("ALTER TABLE messages ADD COLUMN deleted_at DATETIME"))
+def upgrade_schema() -> None:
+    """Apply the schema shipped in this release. Safe to run on every deploy."""
+    rename_messaging_tables()
+    Base.metadata.create_all(bind=engine)
+    rebuild_legacy_direct_chats()
+    add_missing_columns()
