@@ -61,8 +61,8 @@ def test_every_sub_admin_can_message_users(client):
     assert opened.status_code == 200, opened.text
     assert len(opened.json()) == 1
     thread = opened.json()[0]
-    assert thread["title"] == "Platform Admin"
-    assert thread["initials"] == "PA"
+    assert thread["title"] == "Support"
+    assert thread["initials"] == "SU"
     assert thread["subtitle"] == "Support"
     assert thread["unread"] == 0
     assert thread["latest"] is None
@@ -70,7 +70,7 @@ def test_every_sub_admin_can_message_users(client):
     other = client.get("/api/conversations", headers=_auth(riley_token))
     assert other.status_code == 200
     assert other.json()[0]["id"] != thread["id"]
-    assert other.json()[0]["title"] == "Platform Admin"
+    assert other.json()[0]["title"] == "Support"
 
     hidden = client.get(f"/api/conversations/{thread['id']}", headers=_auth(riley_token))
     assert hidden.status_code == 404
@@ -150,13 +150,13 @@ def test_every_sub_admin_can_message_users(client):
         "We can help with that.",
     ]
     assert messages[1]["is_mine"] is False
-    assert messages[1]["sender_name"] == "Platform Admin"
-    assert "Mina" not in user_thread.text
+    assert messages[1]["sender_name"] == "Mina Sub"
 
     user_list = client.get("/api/conversations", headers=_auth(sam_token))
     assert user_list.json()[0]["unread"] == 1
-    assert user_list.json()[0]["latest"]["sender_name"] == "Platform Admin"
-    assert user_list.json()[0]["title"] == "Platform Admin"
+    assert user_list.json()[0]["latest"]["sender_name"] == "Mina Sub"
+    assert user_list.json()[0]["title"] == "Mina Sub"
+    assert user_list.json()[0]["initials"] == "MS"
 
     sub_view = client.get(f"/api/conversations/{thread['id']}/messages", headers=_auth(sub_token))
     assert sub_view.json()["messages"][1]["is_mine"] is True
@@ -467,7 +467,7 @@ def test_phone_chats_show_in_the_panel_and_panel_replies_reach_the_phone(client,
         messages = phone.json()["messages"]
         assert messages[-1]["text"] == "I can see the receipt"
         assert messages[-1]["is_mine"] is False
-        assert messages[-1]["sender_name"] == "Platform Admin"
+        assert messages[-1]["sender_name"] == "Kofi Sub"
     finally:
         settings.fairlead_url = ""
         settings.fairlead_server_key = ""

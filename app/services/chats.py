@@ -16,7 +16,6 @@ from app.schemas.chat import ConversationOut, MessageFileOut, MessageOut, Messag
 from app.schemas.user import ChatInboxItem
 from app.services import spaces
 
-PLATFORM_NAME = "Platform Admin"
 PLATFORM_SUBTITLE = "Support"
 PLATFORM_COLOR = "#0F766E"
 
@@ -59,14 +58,43 @@ def _is_sub_admin_for_user(actor: User, owner: User | None) -> bool:
     return actor.role == UserRole.SUB_ADMIN.value and owner is not None and owner.role == UserRole.USER.value
 
 
+def _display_name(user: User | None) -> str | None:
+    if user is None:
+        return None
+    name = user.display_name.strip()
+    return name or None
+
+
 def _sender_name(message: Message, actor: User) -> str:
-    if actor.role == UserRole.USER.value and message.sender_id != actor.id:
-        return PLATFORM_NAME
     if message.sender_id == actor.id:
         return actor.display_name
-    if message.sender is not None:
-        return message.sender.display_name
-    return PLATFORM_NAME
+    named = _display_name(message.sender)
+    if named is not None:
+        return named
+    return "User"
+
+
+def _support_display_name(db: Session, conversation: Conversation, latest: Message | None) -> str:
+    """Name a user sees for the support thread: the admin who last replied."""
+    if latest is not None and latest.sender_id != conversation.user_id:
+        named = _display_name(latest.sender)
+        if named is not None:
+            return named
+    admin = db.scalar(
+        select(User)
+        .join(Message, Message.sender_id == User.id)
+        .where(
+            Message.conversation_id == conversation.id,
+            Message.deleted_at.is_(None),
+            User.role != UserRole.USER.value,
+        )
+        .order_by(Message.id.desc())
+        .limit(1)
+    )
+    named = _display_name(admin)
+    if named is not None:
+        return named
+    return PLATFORM_SUBTITLE
 
 
 def to_file(stored: MessageFile) -> MessageFileOut:
@@ -123,11 +151,12 @@ def to_message(message: Message, actor: User) -> MessageOut:
     )
 
 
-def _title(conversation: Conversation, actor: User) -> str:
+def _title(db: Session, conversation: Conversation, actor: User, latest: Message | None) -> str:
     if actor.role == UserRole.USER.value:
-        return PLATFORM_NAME
-    if conversation.user is not None:
-        return conversation.user.display_name
+        return _support_display_name(db, conversation, latest)
+    named = _display_name(conversation.user)
+    if named is not None:
+        return named
     return "User"
 
 
@@ -146,12 +175,13 @@ def _color(conversation: Conversation, actor: User) -> str:
 
 
 def present(
+    db: Session,
     conversation: Conversation,
     actor: User,
     latest: Message | None,
     unread: int,
 ) -> ConversationOut:
-    title = _title(conversation, actor)
+    title = _title(db, conversation, actor, latest)
     return ConversationOut(
         id=conversation.id,
         title=title,
@@ -423,6 +453,7 @@ def list_conversations(db: Session, actor: User, query: str | None) -> list[Conv
     unread_by_conversation = _unread_by_conversation(db, actor.id, ids)
     items = [
         present(
+            db,
             conversation,
             actor,
             latest_by_conversation.get(conversation.id),
@@ -448,6 +479,7 @@ def list_conversations(db: Session, actor: User, query: str | None) -> list[Conv
 def get_conversation(db: Session, actor: User, conversation_id: int) -> ConversationOut:
     conversation = _require_visible(db, actor, conversation_id)
     return present(
+        db,
         conversation,
         actor,
         _latest_message(db, conversation.id),
@@ -678,6 +710,7 @@ def mark_read(db: Session, actor: User, conversation_id: int) -> ConversationOut
         _mark_read_through(db, conversation, actor.id, latest_id)
         db.commit()
     return present(
+        db,
         conversation,
         actor,
         _latest_message(db, conversation.id),

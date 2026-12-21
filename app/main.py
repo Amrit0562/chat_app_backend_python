@@ -36,7 +36,7 @@ app = FastAPI(
     title="Chat App Backend",
     description=(
         "Users message the platform. A sub admin reads those threads and replies, including files. "
-        "A user sees replies as Platform Admin."
+        "Each person is shown by their display name."
     ),
     version="1.0.0",
     lifespan=lifespan,

@@ -250,7 +250,7 @@ def test_widget_media_and_text_are_stored_on_the_user_thread(client, monkeypatch
         assert messages[0]["files"][0]["url"].startswith(
             f"https://bkp-v1.blr1.digitaloceanspaces.com/bkp-v1/chat_app/messages/{thread_id}/"
         )
-        assert messages[0]["sender_name"] == "Platform Admin"
+        assert messages[0]["sender_name"] == "Media Sub"
         assert messages[0]["is_mine"] is False
 
         saved = _post(
