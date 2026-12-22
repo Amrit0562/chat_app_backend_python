@@ -334,18 +334,71 @@ def test_files_and_videos_over_10_mb_are_refused(client):
 def test_login_still_works_when_fairlead_is_not_configured(client):
     settings.fairlead_server_key = ""
     settings.fairlead_url = ""
-    response = client.post(
-        "/api/auth/register",
-        json={
-            "username": "fairleaduser",
-            "email": "fairleaduser@example.com",
-            "password": "password123",
-            "display_name": "Fair Lead",
-        },
-    )
-    assert response.status_code == 201, response.text
-    body = response.json()
-    assert body["fairlead"] is None
-    token = body["access_token"]
-    retry = client.post("/api/auth/fairlead-token", headers={"Authorization": f"Bearer {token}"})
-    assert retry.status_code == 503
+    settings.fairlead_webhook_secret = ""
+    settings.fairlead_client_key = ""
+    try:
+        response = client.post(
+            "/api/auth/register",
+            json={
+                "username": "fairleaduser",
+                "email": "fairleaduser@example.com",
+                "password": "password123",
+                "display_name": "Fair Lead",
+            },
+        )
+        assert response.status_code == 201, response.text
+        body = response.json()
+        assert body["fairlead"] is None
+        token = body["access_token"]
+        retry = client.post("/api/auth/fairlead-token", headers={"Authorization": f"Bearer {token}"})
+        assert retry.status_code == 503
+        assert retry.json()["detail"] == "Chat is unavailable because Fairlead is not configured."
+        blocked = client.get("/api/conversations", headers={"Authorization": f"Bearer {token}"})
+        assert blocked.status_code == 503
+        assert blocked.json()["detail"] == "Chat is unavailable because Fairlead is not configured."
+        sent = client.post(
+            "/api/conversations/1/messages",
+            headers={"Authorization": f"Bearer {token}"},
+            json={"text": "This should not send"},
+        )
+        assert sent.status_code == 503
+        assert sent.json()["detail"] == "Chat is unavailable because Fairlead is not configured."
+
+        super_login = client.post(
+            "/api/auth/login",
+            json={"username": "superadmin", "password": "ChangeMe123!"},
+        )
+        assert super_login.status_code == 200, super_login.text
+        created = client.post(
+            "/api/admin/users",
+            headers={"Authorization": f"Bearer {super_login.json()['access_token']}"},
+            json={
+                "username": "fairleadsub",
+                "email": "fairleadsub@example.com",
+                "password": "password123",
+                "display_name": "Fair Lead Sub",
+                "role": "sub_admin",
+            },
+        )
+        assert created.status_code == 201, created.text
+        sub_login = client.post("/api/auth/login", json={"username": "fairleadsub", "password": "password123"})
+        assert sub_login.status_code == 200, sub_login.text
+        sub_token = sub_login.json()["access_token"]
+        inbox = client.get("/api/admin/inbox", headers={"Authorization": f"Bearer {sub_token}"})
+        assert inbox.status_code == 503
+        assert inbox.json()["detail"] == "Chat is unavailable because Fairlead is not configured."
+        widget = client.get(
+            "/api/admin/chat-widget?user_id=" + str(body["user"]["id"]),
+            headers={"Authorization": f"Bearer {sub_token}"},
+        )
+        assert widget.status_code == 503
+        assert widget.json()["detail"] == "Chat is unavailable because Fairlead is not configured."
+        client.cookies.set("chat_session", sub_token)
+        panel = client.get("/api/auth/fairlead-widget-token")
+        assert panel.status_code == 503
+        assert panel.json()["detail"] == "Chat is unavailable because Fairlead is not configured."
+        client.cookies.clear()
+    finally:
+        from tests.fairlead_settings import restore_fairlead_settings
+
+        restore_fairlead_settings()

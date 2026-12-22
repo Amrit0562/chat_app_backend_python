@@ -4,7 +4,7 @@ from fastapi import APIRouter, Depends, HTTPException, Path, Query, status
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.core.deps import require_admin, require_full_access
+from app.core.deps import require_admin, require_fairlead_chat, require_full_access
 from app.core.roles import (
     FULL_ACCESS_ROLES,
     ROLE_LABELS,
@@ -142,7 +142,11 @@ def update_role(
 
 
 @router.get("/inbox", response_model=list[ChatInboxItem], summary="User chats with a preview and unread count")
-def inbox(actor: User = Depends(require_admin), db: Session = Depends(get_db)) -> list[ChatInboxItem]:
+def inbox(
+    actor: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+    _fairlead: None = Depends(require_fairlead_chat),
+) -> list[ChatInboxItem]:
     if actor.role != UserRole.SUB_ADMIN.value:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only a sub admin can open the chat inbox")
     return list_inbox(db, actor)
@@ -153,6 +157,7 @@ def chat_widget(
     user_id: int = Query(ge=1),
     actor: User = Depends(require_admin),
     db: Session = Depends(get_db),
+    _fairlead: None = Depends(require_fairlead_chat),
 ) -> ChatWidgetOut:
     if actor.role != UserRole.SUB_ADMIN.value:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only a sub admin can open a user chat")
@@ -196,6 +201,7 @@ def edit_chat_message(
     reference: str = Path(min_length=1, max_length=64),
     actor: User = Depends(require_admin),
     db: Session = Depends(get_db),
+    _fairlead: None = Depends(require_fairlead_chat),
 ) -> None:
     _require_sub_admin(actor)
     edit_panel_message(db, actor, reference, body.text)
@@ -210,6 +216,7 @@ def delete_chat_message(
     reference: str = Path(min_length=1, max_length=64),
     actor: User = Depends(require_admin),
     db: Session = Depends(get_db),
+    _fairlead: None = Depends(require_fairlead_chat),
 ) -> None:
     _require_sub_admin(actor)
     delete_panel_message(db, actor, reference)
@@ -225,6 +232,7 @@ def forward_chat_message(
     reference: str = Path(min_length=1, max_length=64),
     actor: User = Depends(require_admin),
     db: Session = Depends(get_db),
+    _fairlead: None = Depends(require_fairlead_chat),
 ) -> ForwardMessageOut:
     _require_sub_admin(actor)
     return ForwardMessageOut(forwarded=forward_panel_message(db, actor, reference, body.user_ids))

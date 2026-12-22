@@ -4,14 +4,14 @@ from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
-from app.core.deps import get_current_user
+from app.core.deps import get_current_user, require_fairlead_chat
 from app.core.roles import UserRole
 from app.core.security import create_access_token, read_user_id
 from app.db.database import get_db
 from app.models import User
 from app.schemas import FairleadSession, LoginRequest, RegisterRequest, TokenResponse, UserPublic
 from app.services.accounts import add_user, authenticate
-from app.services.fairlead import FairleadError, issue_user_token
+from app.services.fairlead import FairleadError, fairlead_chat_ready, issue_user_token
 
 CHAT_SESSION_COOKIE = "chat_session"
 
@@ -75,7 +75,11 @@ def me(user: User = Depends(get_current_user)) -> User:
     response_model=FairleadSession,
     summary="Issue the token Fairlead's chat panel requests",
 )
-def fairlead_widget_token(request: Request, db: Session = Depends(get_db)) -> FairleadSession:
+def fairlead_widget_token(
+    request: Request,
+    db: Session = Depends(get_db),
+    _fairlead: None = Depends(require_fairlead_chat),
+) -> FairleadSession:
     user = _user_for_widget(request, db)
     if user.role != UserRole.SUB_ADMIN.value:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only a sub admin can open the chat panel.")
@@ -83,13 +87,19 @@ def fairlead_widget_token(request: Request, db: Session = Depends(get_db)) -> Fa
 
 
 @router.post("/fairlead-token", response_model=FairleadSession, summary="Issue a Fairlead user token")
-def fairlead_token(user: User = Depends(get_current_user)) -> FairleadSession:
+def fairlead_token(
+    user: User = Depends(get_current_user),
+    _fairlead: None = Depends(require_fairlead_chat),
+) -> FairleadSession:
     return _require_fairlead_session(user)
 
 
 def _require_fairlead_session(user: User) -> FairleadSession:
-    if not settings.fairlead_server_key or not settings.fairlead_url:
-        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Fairlead is not configured.")
+    if not fairlead_chat_ready():
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Chat is unavailable because Fairlead is not configured.",
+        )
     try:
         issued = issue_user_token(user)
     except FairleadError as error:

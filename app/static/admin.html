@@ -607,7 +607,10 @@
         showLogin("Your session expired. Sign in again.");
         return;
       }
-      if (!result.ok) return;
+      if (!result.ok) {
+        toast(errorMessage(result.data));
+        return;
+      }
       const next = result.data;
       let unseen = 0;
       for (const item of next) {

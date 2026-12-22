@@ -78,8 +78,9 @@ def _history(client, channel_id: str) -> list[dict]:
 @pytest.fixture
 def panel(monkeypatch):
     settings.fairlead_webhook_secret = SECRET
-    settings.fairlead_server_key = ""
-    settings.fairlead_url = ""
+    settings.fairlead_server_key = "server-key"
+    settings.fairlead_url = "http://fairlead.test"
+    settings.fairlead_client_key = "client-key"
     settings.do_spaces_access_key_id = "key"
     settings.do_spaces_secret_access_key = "secret"
     settings.do_spaces_bucket = "bkp-v1"

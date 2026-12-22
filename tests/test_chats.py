@@ -277,12 +277,9 @@ def test_opening_chat_puts_every_sub_admin_on_the_fairlead_channel(client, monke
         missing = client.get("/api/auth/fairlead-widget-token")
         assert missing.status_code == 401
     finally:
-        settings.fairlead_url = ""
-        settings.fairlead_server_key = ""
-        settings.fairlead_client_key = ""
-        settings.fairlead_ws_host = ""
-        settings.fairlead_ws_port = 0
-        settings.fairlead_ws_scheme = "https"
+        from tests.fairlead_settings import restore_fairlead_settings
+
+        restore_fairlead_settings()
 
 
 def test_sub_admin_inbox_shows_a_preview_and_unread_count(client):
@@ -469,8 +466,8 @@ def test_phone_chats_show_in_the_panel_and_panel_replies_reach_the_phone(client,
         assert messages[-1]["is_mine"] is False
         assert messages[-1]["sender_name"] == "Kofi Sub"
     finally:
-        settings.fairlead_url = ""
-        settings.fairlead_server_key = ""
-        settings.fairlead_webhook_secret = ""
+        from tests.fairlead_settings import restore_fairlead_settings
+
+        restore_fairlead_settings()
         settings.do_spaces_access_key_id = ""
         settings.do_spaces_secret_access_key = ""

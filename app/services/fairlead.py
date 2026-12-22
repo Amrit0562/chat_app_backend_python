@@ -851,6 +851,16 @@ def fairlead_configured() -> bool:
     return bool(settings.fairlead_server_key and settings.fairlead_url)
 
 
+def fairlead_chat_ready() -> bool:
+    """Chat stays closed unless the Fairlead URL and secrets are all set."""
+    return bool(
+        settings.fairlead_url.strip()
+        and settings.fairlead_server_key.strip()
+        and settings.fairlead_webhook_secret.strip()
+        and settings.fairlead_client_key.strip()
+    )
+
+
 def widget_settings() -> dict[str, str | int] | None:
     if (
         not settings.fairlead_url

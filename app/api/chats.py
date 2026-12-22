@@ -5,7 +5,7 @@ from fastapi import APIRouter, Depends, File, Form, Query, UploadFile, status
 from fastapi.responses import Response
 from sqlalchemy.orm import Session
 
-from app.core.deps import get_current_user
+from app.core.deps import get_current_user, require_fairlead_chat
 from app.db.database import get_db
 from app.models import User
 from app.schemas.chat import (
@@ -29,7 +29,11 @@ from app.services.chats import (
     send_message,
 )
 
-router = APIRouter(prefix="/api/conversations", tags=["chats"])
+router = APIRouter(
+    prefix="/api/conversations",
+    tags=["chats"],
+    dependencies=[Depends(require_fairlead_chat)],
+)
 
 
 @router.get("", response_model=list[ConversationOut], summary="Support threads visible to the signed-in account")
