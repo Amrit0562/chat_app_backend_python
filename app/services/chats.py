@@ -740,6 +740,9 @@ def _apply_edit(db: Session, actor: User, message: Message, text: str) -> None:
         message.text = text
         message.edited_at = _utcnow()
         db.commit()
+        from app.services.fairlead import edit_in_panel
+
+        edit_in_panel(db, message)
 
 
 def edit_panel_message(db: Session, actor: User, reference: str, text: str) -> None:

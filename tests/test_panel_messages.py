@@ -203,6 +203,44 @@ def test_replies_show_the_quoted_message(client, panel):
     assert rows[1]["reply_to"]["text"] == "Is it open?"
 
 
+def _webhook(client, payload: dict) -> None:
+    body = json.dumps(payload).encode()
+    stamp = str(int(time.time()))
+    digest = hmac.new(SECRET.encode(), f"{stamp}.".encode() + body, hashlib.sha256).hexdigest()
+    response = client.post("/fairlead/webhook", content=body, headers={"Fairlead-Signature": f"t={stamp},v1={digest}"})
+    assert response.status_code == 204, response.text
+
+
+def test_an_edit_made_through_fairlead_reaches_the_phone(client, panel):
+    user_token, user = _register(client, "fledit", "Fairlead Edit")
+    thread_id = _thread(client, user_token, "fleditchan")
+    sent = client.post(f"/api/conversations/{thread_id}/messages", headers=_auth(user_token), json={"text": "Helo"})
+    local_id = sent.json()["id"]
+    message = {
+        "id": "01JFLEDIT0000000000000000",
+        "channel_id": "fleditchan",
+        "type": "text",
+        "text": "Helo",
+        "sender": {"id": str(user["id"])},
+        "client_message_id": f"native-{local_id}",
+        "created_at": "2026-12-22T10:00:00Z",
+    }
+    _webhook(client, {"id": "evt_fledit_1", "event": "message.created", "data": {"message": message}})
+    _webhook(
+        client,
+        {
+            "id": "evt_fledit_2",
+            "event": "message.updated",
+            "data": {"message": {**message, "text": "Hello", "edited_at": "2026-12-22T10:01:00Z"}},
+        },
+    )
+
+    phone = client.get(f"/api/conversations/{thread_id}/messages", headers=_auth(user_token)).json()["messages"]
+    assert [item["text"] for item in phone] == ["Hello"]
+    assert phone[0]["edited_at"]
+    assert _history(client, "fleditchan")[0]["text"] == "Hello"
+
+
 def test_phone_edits_own_text_and_replies_with_a_photo(client, panel):
     user_token, _user = _register(client, "phoneedit", "Phone Edit")
     sub_token, _sub = _sub_admin(client, "phonesub", "Phone Sub")

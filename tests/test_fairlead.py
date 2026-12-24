@@ -63,6 +63,36 @@ def test_webhook_stores_a_message_once_and_history_returns_it(client):
     assert body["data"][0]["text"] == "hello"
 
 
+def test_webhook_stores_an_edit_and_keeps_the_original_time(client):
+    settings.fairlead_webhook_secret = SECRET
+    message = {
+        "id": "msg_edit",
+        "channel_id": "chan_edit",
+        "type": "text",
+        "text": "helo",
+        "sender": {"id": "1", "display_name": "Ada"},
+        "created_at": "2026-12-15T00:00:00Z",
+    }
+    created = {"id": "evt_edit_1", "event": "message.created", "data": {"channel": {"id": "chan_edit"}, "message": message}}
+    updated = {
+        "id": "evt_edit_2",
+        "event": "message.updated",
+        "data": {
+            "channel": {"id": "chan_edit"},
+            "message": {**message, "text": "hello", "created_at": None, "edited_at": "2026-12-15T00:05:00Z"},
+            "edited_by": {"id": "1"},
+        },
+    }
+    assert _post(client, "/fairlead/webhook", created).status_code == 204
+    assert _post(client, "/fairlead/webhook", updated).status_code == 204
+
+    history = _post(client, "/fairlead/history", {"channel_id": "chan_edit", "direction": "before", "limit": 50})
+    row = history.json()["data"][0]
+    assert row["text"] == "hello"
+    assert row["created_at"] == "2026-12-15T00:00:00Z"
+    assert row["edited_at"] == "2026-12-15T00:05:00Z"
+
+
 def test_media_upload_and_download(client):
     settings.fairlead_webhook_secret = SECRET
     settings.public_base_url = "http://127.0.0.1:8000"

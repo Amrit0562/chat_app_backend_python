@@ -107,8 +107,11 @@ def receive_event(db: Session, envelope: dict) -> None:
 
 def _apply(db: Session, event_name: str, data: dict) -> None:
     if event_name == "message.created":
-        _store_message(db, data)
+        _store_message(db, data, event_name)
         _copy_panel_message(db, data)
+    elif event_name == "message.updated":
+        _store_message(db, data, event_name)
+        _edit_panel_copy(db, data)
     elif event_name == "message.deleted":
         _delete_message(db, data)
         _delete_panel_copy(db, data)
@@ -122,7 +125,7 @@ def _apply(db: Session, event_name: str, data: dict) -> None:
         _update_read(db, data)
 
 
-def _store_message(db: Session, data: dict) -> None:
+def _store_message(db: Session, data: dict, event_name: str) -> None:
     message = data.get("message")
     if (
         not isinstance(message, dict)
@@ -133,7 +136,7 @@ def _store_message(db: Session, data: dict) -> None:
     ):
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail="message.created needs a message id and a channel id.",
+            detail=f"{event_name} needs a message id and a channel id.",
         )
     channel = data.get("channel")
     _remember_channel(db, channel if isinstance(channel, dict) else {}, message["channel_id"])
@@ -150,7 +153,8 @@ def _store_message(db: Session, data: dict) -> None:
         "reply_to_id": message.get("reply_to_id"),
         "metadata": message.get("metadata"),
         "client_message_id": message.get("client_message_id"),
-        "created_at": message.get("created_at"),
+        "created_at": message.get("created_at") or previous.get("created_at"),
+        "edited_at": message.get("edited_at") or previous.get("edited_at"),
     }
     if existing is None:
         db.add(FairleadMessage(id=message["id"], channel_id=message["channel_id"], payload=payload))
@@ -610,6 +614,34 @@ def _copy_panel_file(db: Session, message: Message, reference: object, media_typ
             created_at=message.created_at,
         )
     )
+
+
+def _edit_panel_copy(db: Session, data: dict) -> None:
+    message = data.get("message")
+    if not isinstance(message, dict) or not isinstance(message.get("id"), str) or not isinstance(message.get("text"), str):
+        return
+    row = db.scalar(select(Message).where(Message.fairlead_id == message["id"]))
+    if row is None or row.deleted_at is not None or row.text == message["text"]:
+        return
+    row.text = message["text"]
+    row.edited_at = _message_time(message.get("edited_at"))
+
+
+def edit_in_panel(db: Session, message: Message) -> None:
+    """Show an edit made in the app in every open chat panel."""
+    if not fairlead_configured() or not message.fairlead_id:
+        return
+    conversation = db.get(Conversation, message.conversation_id)
+    if conversation is None or not conversation.fairlead_channel_id:
+        return
+    try:
+        _server_json(
+            "PATCH",
+            f"/api/v1/server/channels/{quote(conversation.fairlead_channel_id)}/messages/{quote(message.fairlead_id)}",
+            {"text": message.text},
+        )
+    except FairleadError:
+        logger.warning("Could not show the edit of message %s in the Fairlead panel.", message.id)
 
 
 def _delete_panel_copy(db: Session, data: dict) -> None:
